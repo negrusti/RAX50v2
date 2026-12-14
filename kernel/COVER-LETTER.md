@@ -65,7 +65,7 @@ On a Netgear RAX50v2 running OpenWrt 25.12 on this kernel:
  - 17: the 160 MHz capabilities and a firmware-DFS access point on
    channel 36 (60 s CAC, then beaconing at 160 MHz). A 160 MHz client and
    a real radar event are not tested.
- - 18: with brcmfmac.wet=1 and 4addr on the uplink station, the station
+ - 18: with 4addr on the uplink station, the station
    in a Linux bridge whose MAC differs from its own: the bridge got its
    own DHCP lease from the access point and reached the gateway and the
    Internet (ICMP, DNS, HTTP). With patch 20, the same from boot with the

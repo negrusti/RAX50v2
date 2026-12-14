@@ -30,11 +30,12 @@ The learned addresses age out after ten minutes of silence. A debugfs
 file, ieee80211/phyN/wet, lists them with counters.
 
 cfg80211 only lets a station into a bridge in 4addr mode, so the switch
-is 4addr: with the new wet module parameter the wiphy advertises 4addr
-for stations, and turning 4addr on enables the translation. The frames
-on the air keep three addresses, which is why this needs the module
-parameter. Turning it on or off on a connected station leaves the
-connection alone.
+is 4addr: the wiphy advertises 4addr for stations, and turning 4addr on
+enables the translation. Stations without 4addr are not changed. The
+frames on the air keep three addresses, so this works with any AP, but
+an AP that expects four-address frames from a 4addr station sees an
+ordinary client instead. Turning 4addr on or off on a connected station
+leaves the connection alone.
 
 This patch was written with an AI coding assistant (Claude, by
 Anthropic). It produced the code and this changelog from the vendor
@@ -43,14 +44,12 @@ submitter, who tested the result on a Netgear RAX50v2. The cover letter
 lists what was tested on hardware.
 ---
  .../broadcom/brcm80211/brcmfmac/Makefile      |   1 +
- .../broadcom/brcm80211/brcmfmac/cfg80211.c    |  22 +
- .../broadcom/brcm80211/brcmfmac/common.c      |   5 +
- .../broadcom/brcm80211/brcmfmac/common.h      |   2 +
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    |  21 +
  .../broadcom/brcm80211/brcmfmac/core.c        |  11 +
  .../broadcom/brcm80211/brcmfmac/core.h        |   2 +
  .../broadcom/brcm80211/brcmfmac/wet.c         | 652 ++++++++++++++++++
  .../broadcom/brcm80211/brcmfmac/wet.h         |  17 +
- 8 files changed, 712 insertions(+)
+ 6 files changed, 704 insertions(+)
  create mode 100644 drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.c
  create mode 100644 drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.h
 
@@ -121,61 +120,17 @@ index 371ec758b..bad6d8985 100644
  	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
  
  done:
-@@ -8417,6 +8434,11 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+@@ -8417,6 +8434,10 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
  		wiphy->flags |= WIPHY_FLAG_SUPPORTS_TDLS;
  	if (!ifp->drvr->settings->roamoff)
  		wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
 +	/* 4addr on a station means WET: the station is bridged by MAC
 +	 * address translation, the frames on the air keep three addresses.
 +	 */
-+	if (ifp->drvr->settings->wet)
-+		wiphy->flags |= WIPHY_FLAG_4ADDR_STATION;
++	wiphy->flags |= WIPHY_FLAG_4ADDR_STATION;
  	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_FWSUP)) {
  		wiphy_ext_feature_set(wiphy,
  				      NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
-diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
-index d97b513ee..812b23565 100644
---- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
-+++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
-@@ -68,6 +68,10 @@ static int brcmf_iapp_enable;
- module_param_named(iapp, brcmf_iapp_enable, int, 0);
- MODULE_PARM_DESC(iapp, "Enable partial support for the obsoleted Inter-Access Point Protocol");
- 
-+static int brcmf_wet;
-+module_param_named(wet, brcmf_wet, int, 0444);
-+MODULE_PARM_DESC(wet, "Bridge station interfaces set to 4addr by MAC address translation (WET)");
-+
- #ifdef DEBUG
- /* always succeed brcmf_bus_started() */
- static int brcmf_ignore_probe_fail;
-@@ -542,6 +546,7 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
- 	settings->fcmode = brcmf_fcmode;
- 	settings->roamoff = !!brcmf_roamoff;
- 	settings->iapp = !!brcmf_iapp_enable;
-+	settings->wet = !!brcmf_wet;
- #ifdef DEBUG
- 	settings->ignore_probe_fail = !!brcmf_ignore_probe_fail;
- #endif
-diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
-index 3bdb6984b..53a96d115 100644
---- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
-+++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
-@@ -37,6 +37,7 @@ extern struct brcmf_mp_global_t brcmf_mp_global;
-  * @feature_disable: Feature_disable bitmask.
-  * @fcmode: FWS flow control.
-  * @roamoff: Firmware roaming off?
-+ * @wet: Bridge stations that have 4addr on by MAC address translation.
-  * @ignore_probe_fail: Ignore probe failure.
-  * @trivial_ccode_map: Assume firmware uses ISO3166 country codes with rev 0
-  * @country_codes: If available, pointer to struct for translating country codes
-@@ -48,6 +49,7 @@ struct brcmf_mp_device {
- 	int		fcmode;
- 	bool		roamoff;
- 	bool		iapp;
-+	bool		wet;
- 	bool		ignore_probe_fail;
- 	bool		trivial_ccode_map;
- 	struct brcmfmac_pd_cc *country_codes;
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
 index 62bc17f06..c7f7dcb06 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c

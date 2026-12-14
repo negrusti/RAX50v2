@@ -24,7 +24,7 @@ patch, each one building on its own.
 | 15 | `wifi: brcmfmac:` apsta and mbss at preinit | 5 GHz AP next to STA |
 | 16 | `wifi: brcmfmac: pcie:` BCM6715 PCIe IPC; enables the device | 5 GHz |
 | 17 | `wifi: brcmfmac:` 160 MHz and firmware DFS on the BCM6715 | 5 GHz, `dfs_ap=1` opt-in |
-| 18 | `wifi: brcmfmac:` bridge station interfaces by MAC address translation (WET) | 5 GHz client bridging, `wet=1` opt-in |
+| 18 | `wifi: brcmfmac:` bridge station interfaces by MAC address translation (WET) | 5 GHz client bridging, on for stations set to 4addr |
 | 19 | `wifi: brcmfmac: msgbuf:` recover a stalled multicast flowring of an AP | 5 GHz AP keeps working when the firmware stops fetching its broadcast ring |
 | 20 | `wifi: brcmfmac:` control port over nl80211 | EAPOL to wpa_supplicant/hostapd over nl80211; a WET station can connect from inside a bridge |
 
@@ -40,7 +40,11 @@ Patch 18 (WET) was tested on the router for IPv4 and IPv6: first as a module
 (DHCP, ICMP, DNS, HTTP through a bridge behind the station), then with patch 20
 and OpenWrt's `option wds '1'` from boot, with the 2.4 GHz AP in the bridge: a
 phone got its IPv4 and IPv6 addresses from the upstream router and passed an
-IPv6 test. In images it is built in but off by default.
+IPv6 test. Without the module parameter, the same works from boot with the
+5 GHz AP, on the station's own radio, in the bridge instead. The upstream
+router sees every host behind the bridge under the station's MAC address,
+as one client whose IP address changes. In images it is built in; it is off until a station is set
+to 4addr ("Client (WDS)" in LuCI), with no module parameter.
 Patch 17 is the least tested of the rest: the 160 MHz capabilities and a
 firmware-DFS access point on channel 36 have run on the router, but a 160 MHz
 client and a real radar event have not.
