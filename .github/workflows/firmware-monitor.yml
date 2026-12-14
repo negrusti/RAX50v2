@@ -1,0 +1,35 @@
+name: Netgear Firmware Monitor
+
+on:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: firmware-monitor
+  cancel-in-progress: false
+
+jobs:
+  check-firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools mtd-utils \
+            unzip binutils curl
+
+      - name: Check firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/firmware-monitor.py
