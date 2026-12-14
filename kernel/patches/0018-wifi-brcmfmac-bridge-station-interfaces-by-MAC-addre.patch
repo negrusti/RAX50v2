@@ -1,0 +1,925 @@
+From dc3476c56f4aa29bde3ec67d5de750170539463f Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 11:47:30 +0000
+Subject: [PATCH 18/18] wifi: brcmfmac: bridge station interfaces by MAC
+ address translation
+
+A station sends frames with its own address as the source, so cfg80211
+keeps it out of bridges unless it uses four-address frames. The vendor
+driver of the BCM6715 bridges a station anyway with WET (wireless
+Ethernet bridging): the host driver translates addresses like a layer-2
+NAT, and the firmware only gets the "wet_enab" flag. The BCM6715
+firmware has no translation of its own and no proxy-station support.
+
+Add the same translation to brcmfmac:
+
+- On transmit, frames from other hosts get the station's address as the
+  source, and so do the hardware addresses in ARP and in the link-layer
+  address options of IPv6 neighbour discovery. The IPv4 and IPv6 source
+  addresses are learned. DHCP requests get the broadcast flag, as the
+  server cannot reach the client's own address. Frames that are not
+  ARP, IPv4 or IPv6 are dropped, since there is nothing to translate
+  them back with.
+- On receive, the destination of unicast frames to the station is
+  restored from the IPv4 or IPv6 destination, the ARP target, or the
+  client address of a DHCP reply. Multicast IP that the AP converted
+  to unicast gets its multicast address back.
+- Frames from or to the station's own address are not touched.
+
+The learned addresses age out after ten minutes of silence. A debugfs
+file, ieee80211/phyN/wet, lists them with counters.
+
+cfg80211 only lets a station into a bridge in 4addr mode, so the switch
+is 4addr: with the new wet module parameter the wiphy advertises 4addr
+for stations, and turning 4addr on enables the translation. The frames
+on the air keep three addresses, which is why this needs the module
+parameter. Turning it on or off on a connected station leaves the
+connection alone.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from the vendor
+driver's binary and tests on the device, under the direction of the
+submitter, who tested the result on a Netgear RAX50v2. The cover letter
+lists what was tested on hardware.
+---
+ .../broadcom/brcm80211/brcmfmac/Makefile      |   1 +
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    |  22 +
+ .../broadcom/brcm80211/brcmfmac/common.c      |   5 +
+ .../broadcom/brcm80211/brcmfmac/common.h      |   2 +
+ .../broadcom/brcm80211/brcmfmac/core.c        |  11 +
+ .../broadcom/brcm80211/brcmfmac/core.h        |   2 +
+ .../broadcom/brcm80211/brcmfmac/wet.c         | 652 ++++++++++++++++++
+ .../broadcom/brcm80211/brcmfmac/wet.h         |  17 +
+ 8 files changed, 712 insertions(+)
+ create mode 100644 drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.c
+ create mode 100644 drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.h
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+index e5ca0f511..4c21630ce 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+@@ -25,6 +25,7 @@ brcmfmac-objs += \
+ 		btcoex.o \
+ 		vendor.o \
+ 		pno.o \
++		wet.o \
+ 		xtlv.o
+ brcmfmac-$(CONFIG_BRCMFMAC_PROTO_BCDC) += \
+ 		bcdc.o \
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 371ec758b..bad6d8985 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -36,6 +36,7 @@
+ #include "bus.h"
+ #include "common.h"
+ #include "fwvid.h"
++#include "wet.h"
+ 
+ #define BRCMF_SCAN_IE_LEN_MAX		2048
+ 
+@@ -901,12 +902,17 @@ struct wireless_dev *brcmf_apsta_add_vif(struct wiphy *wiphy, const char *name,
+ 	}
+ 
+ 	strscpy(ifp->ndev->name, name, sizeof(ifp->ndev->name));
++	/* cfg80211 lets the station be bridged when use_4addr is set */
++	vif->wdev.use_4addr = type == NL80211_IFTYPE_STATION &&
++			      params->use_4addr > 0;
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+ 		free_netdev(ifp->ndev);
+ 		goto fail;
+ 	}
++	if (vif->wdev.use_4addr)
++		brcmf_wet_set(ifp, true);
+ 
+ 	return &ifp->vif->wdev;
+ 
+@@ -1421,6 +1427,12 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
+ 		else
+ 			return 0;
+ 	}
++	/* only 4addr changes: switch WET, the firmware role stays */
++	if (type == NL80211_IFTYPE_STATION &&
++	    vif->wdev.iftype == NL80211_IFTYPE_STATION &&
++	    params && params->use_4addr != -1)
++		return brcmf_wet_set(ifp, params->use_4addr);
++
+ 	err = brcmf_vif_change_validate(wiphy_to_cfg(wiphy), vif, type);
+ 	if (err) {
+ 		bphy_err(drvr, "iface validation failed: err=%d\n", err);
+@@ -1467,6 +1479,11 @@ brcmf_cfg80211_change_iface(struct wiphy *wiphy, struct net_device *ndev,
+ 	}
+ 	ndev->ieee80211_ptr->iftype = type;
+ 
++	if (type == NL80211_IFTYPE_STATION && params && params->use_4addr != -1)
++		err = brcmf_wet_set(ifp, params->use_4addr);
++	else if (type != NL80211_IFTYPE_STATION && rcu_access_pointer(ifp->wet))
++		brcmf_wet_set(ifp, false);
++
+ 	brcmf_cfg80211_update_proto_addr_mode(&vif->wdev);
+ 
+ done:
+@@ -8417,6 +8434,11 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_TDLS;
+ 	if (!ifp->drvr->settings->roamoff)
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_FW_ROAM;
++	/* 4addr on a station means WET: the station is bridged by MAC
++	 * address translation, the frames on the air keep three addresses.
++	 */
++	if (ifp->drvr->settings->wet)
++		wiphy->flags |= WIPHY_FLAG_4ADDR_STATION;
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_FWSUP)) {
+ 		wiphy_ext_feature_set(wiphy,
+ 				      NL80211_EXT_FEATURE_4WAY_HANDSHAKE_STA_PSK);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+index d97b513ee..812b23565 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -68,6 +68,10 @@ static int brcmf_iapp_enable;
+ module_param_named(iapp, brcmf_iapp_enable, int, 0);
+ MODULE_PARM_DESC(iapp, "Enable partial support for the obsoleted Inter-Access Point Protocol");
+ 
++static int brcmf_wet;
++module_param_named(wet, brcmf_wet, int, 0444);
++MODULE_PARM_DESC(wet, "Bridge station interfaces set to 4addr by MAC address translation (WET)");
++
+ #ifdef DEBUG
+ /* always succeed brcmf_bus_started() */
+ static int brcmf_ignore_probe_fail;
+@@ -542,6 +546,7 @@ struct brcmf_mp_device *brcmf_get_module_param(struct device *dev,
+ 	settings->fcmode = brcmf_fcmode;
+ 	settings->roamoff = !!brcmf_roamoff;
+ 	settings->iapp = !!brcmf_iapp_enable;
++	settings->wet = !!brcmf_wet;
+ #ifdef DEBUG
+ 	settings->ignore_probe_fail = !!brcmf_ignore_probe_fail;
+ #endif
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
+index 3bdb6984b..53a96d115 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.h
+@@ -37,6 +37,7 @@ extern struct brcmf_mp_global_t brcmf_mp_global;
+  * @feature_disable: Feature_disable bitmask.
+  * @fcmode: FWS flow control.
+  * @roamoff: Firmware roaming off?
++ * @wet: Bridge stations that have 4addr on by MAC address translation.
+  * @ignore_probe_fail: Ignore probe failure.
+  * @trivial_ccode_map: Assume firmware uses ISO3166 country codes with rev 0
+  * @country_codes: If available, pointer to struct for translating country codes
+@@ -48,6 +49,7 @@ struct brcmf_mp_device {
+ 	int		fcmode;
+ 	bool		roamoff;
+ 	bool		iapp;
++	bool		wet;
+ 	bool		ignore_probe_fail;
+ 	bool		trivial_ccode_map;
+ 	struct brcmfmac_pd_cc *country_codes;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index 62bc17f06..c7f7dcb06 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -30,6 +30,7 @@
+ #include "proto.h"
+ #include "pcie.h"
+ #include "common.h"
++#include "wet.h"
+ 
+ #define MAX_WAIT_FOR_8021X_TX			msecs_to_jiffies(950)
+ 
+@@ -354,6 +355,13 @@ static netdev_tx_t brcmf_netdev_start_xmit(struct sk_buff *skb,
+ 		goto done;
+ 	}
+ 
++	/* a bridged station sends frames of other hosts as its own */
++	ret = brcmf_wet_tx(ifp, skb);
++	if (ret) {
++		dev_kfree_skb(skb);
++		goto done;
++	}
++
+ 	eh = (struct ethhdr *)(skb->data);
+ 
+ 	if (eh->h_proto == htons(ETH_P_PAE))
+@@ -425,6 +433,8 @@ void brcmf_netif_rx(struct brcmf_if *ifp, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
++	brcmf_wet_rx(ifp, skb);
++
+ 	ifp->ndev->stats.rx_bytes += skb->len;
+ 	ifp->ndev->stats.rx_packets++;
+ 
+@@ -948,6 +958,7 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+ 			cancel_work_sync(&ifp->multicast_work);
+ 			cancel_work_sync(&ifp->ndoffload_work);
+ 		}
++		brcmf_wet_detach(ifp);
+ 		brcmf_net_detach(ifp->ndev, locked);
+ 	} else {
+ 		/* Only p2p device interfaces which get dynamically created
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+index 399b6810e..11bd721b9 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+@@ -184,6 +184,7 @@ enum brcmf_netif_stop_reason {
+  * @pend_8021x_cnt: tracks outstanding number of 802.1x frames.
+  * @pend_8021x_wait: used for signalling change in count.
+  * @fwil_fwerr: flag indicating fwil layer should return firmware error codes.
++ * @wet: MAC address translation state, when the station is bridged (WET).
+  */
+ struct brcmf_if {
+ 	struct brcmf_pub *drvr;
+@@ -202,6 +203,7 @@ struct brcmf_if {
+ 	struct in6_addr ipv6_addr_tbl[NDOL_MAX_ENTRIES];
+ 	u8 ipv6addr_idx;
+ 	bool fwil_fwerr;
++	struct brcmf_wet __rcu *wet;
+ };
+ 
+ int brcmf_netdev_wait_pend8021x(struct brcmf_if *ifp);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.c
+new file mode 100644
+index 000000000..81cdf9cfc
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.c
+@@ -0,0 +1,652 @@
++// SPDX-License-Identifier: ISC
++/*
++ * Wireless Ethernet bridging (WET) for brcmfmac station interfaces.
++ *
++ * A 3-address station may only send frames with its own address as the
++ * source, so it cannot carry traffic for other hosts in a bridge. WET makes
++ * it look like one host to the AP: on transmit the source address of frames
++ * from other hosts, and the hardware addresses in ARP and IPv6 neighbour
++ * discovery, are replaced with the station's address, and the host's IP
++ * addresses are learned. On receive the destination address of unicast
++ * frames is restored from the IPv4 or IPv6 destination address.
++ *
++ * The Broadcom vendor driver does the same in the host driver (DHD_WET);
++ * the firmware only gets the "wet_enab" flag.
++ */
++
++#include <linux/debugfs.h>
++#include <linux/etherdevice.h>
++#include <linux/if_arp.h>
++#include <linux/if_vlan.h>
++#include <linux/icmpv6.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/jhash.h>
++#include <linux/rtnetlink.h>
++#include <linux/seq_file.h>
++#include <linux/udp.h>
++#include <linux/unaligned.h>
++#include <net/cfg80211.h>
++#include <net/checksum.h>
++#include <net/if_inet6.h>
++#include <net/ip.h>
++#include <net/ndisc.h>
++
++#include "bus.h"
++#include "core.h"
++#include "debug.h"
++#include "fwil.h"
++#include "wet.h"
++
++#define BRCMF_WET_HASH_BITS	6
++#define BRCMF_WET_MAX_ENTRIES	512
++#define BRCMF_WET_AGE		(600 * HZ)
++#define BRCMF_WET_GC_INTERVAL	(60 * HZ)
++
++#define BRCMF_WET_BOOTP_LEN	236
++#define BRCMF_WET_BOOTP_FLAGS	10
++#define BRCMF_WET_BOOTP_CHADDR	28
++#define BRCMF_WET_BOOTP_BCAST	htons(0x8000)
++#define BOOTREQUEST		1
++#define BOOTREPLY		2
++
++enum brcmf_wet_kind {
++	BRCMF_WET_IPV4,
++	BRCMF_WET_IPV6,
++	BRCMF_WET_DHCP,		/* DHCP client without an address yet */
++};
++
++union brcmf_wet_key {
++	__be32 v4;
++	struct in6_addr v6;
++	u8 hw[ETH_ALEN];
++};
++
++struct brcmf_wet_entry {
++	struct hlist_node node;
++	struct rcu_head rcu;
++	u8 kind;
++	u8 mac[ETH_ALEN];
++	union brcmf_wet_key key;
++	unsigned long seen;
++};
++
++struct brcmf_wet {
++	struct brcmf_if *ifp;
++	spinlock_t lock;		/* writers of hash and count */
++	unsigned int count;
++	struct hlist_head hash[1 << BRCMF_WET_HASH_BITS];
++	struct delayed_work gc;
++	struct rcu_head rcu;
++	atomic_long_t tx, rx, tx_drop, rx_miss, full;
++};
++
++static unsigned int brcmf_wet_keylen(u8 kind)
++{
++	switch (kind) {
++	case BRCMF_WET_IPV4:
++		return sizeof(__be32);
++	case BRCMF_WET_IPV6:
++		return sizeof(struct in6_addr);
++	default:
++		return ETH_ALEN;
++	}
++}
++
++static u32 brcmf_wet_hash(u8 kind, const void *key)
++{
++	return jhash(key, brcmf_wet_keylen(kind), kind) &
++	       ((1 << BRCMF_WET_HASH_BITS) - 1);
++}
++
++static struct brcmf_wet_entry *
++brcmf_wet_find(struct brcmf_wet *wet, u8 kind, const void *key)
++{
++	struct brcmf_wet_entry *e;
++
++	hlist_for_each_entry_rcu(e, &wet->hash[brcmf_wet_hash(kind, key)], node,
++				 lockdep_is_held(&wet->lock))
++		if (e->kind == kind &&
++		    !memcmp(&e->key, key, brcmf_wet_keylen(kind)))
++			return e;
++	return NULL;
++}
++
++/* Called with rcu_read_lock held and BHs off (transmit path). */
++static void brcmf_wet_learn(struct brcmf_wet *wet, u8 kind, const void *key,
++			    const u8 *mac)
++{
++	struct brcmf_wet_entry *e, *n;
++
++	/* key and mac may be unaligned fields of the frame */
++	e = brcmf_wet_find(wet, kind, key);
++	if (e && ether_addr_equal_unaligned(e->mac, mac)) {
++		if (time_after(jiffies, READ_ONCE(e->seen) + HZ))
++			WRITE_ONCE(e->seen, jiffies);
++		return;
++	}
++
++	spin_lock(&wet->lock);
++	e = brcmf_wet_find(wet, kind, key);
++	if (!e && wet->count >= BRCMF_WET_MAX_ENTRIES) {
++		atomic_long_inc(&wet->full);
++		goto out;
++	}
++	n = kzalloc_obj(*n, GFP_ATOMIC);
++	if (!n)
++		goto out;
++	n->kind = kind;
++	memcpy(&n->key, key, brcmf_wet_keylen(kind));
++	memcpy(n->mac, mac, ETH_ALEN);
++	n->seen = jiffies;
++	if (e) {
++		/* the address moved to another host */
++		hlist_replace_rcu(&e->node, &n->node);
++		kfree_rcu(e, rcu);
++	} else {
++		hlist_add_head_rcu(&n->node,
++				   &wet->hash[brcmf_wet_hash(kind, key)]);
++		wet->count++;
++	}
++out:
++	spin_unlock(&wet->lock);
++}
++
++static void brcmf_wet_gc(struct work_struct *work)
++{
++	struct brcmf_wet *wet = container_of(to_delayed_work(work),
++					     struct brcmf_wet, gc);
++	struct brcmf_wet_entry *e;
++	struct hlist_node *tmp;
++	int i;
++
++	spin_lock_bh(&wet->lock);
++	for (i = 0; i < ARRAY_SIZE(wet->hash); i++)
++		hlist_for_each_entry_safe(e, tmp, &wet->hash[i], node) {
++			if (time_before(jiffies, READ_ONCE(e->seen) +
++					BRCMF_WET_AGE))
++				continue;
++			hlist_del_rcu(&e->node);
++			kfree_rcu(e, rcu);
++			wet->count--;
++		}
++	spin_unlock_bh(&wet->lock);
++	schedule_delayed_work(&wet->gc, BRCMF_WET_GC_INTERVAL);
++}
++
++/* Make the frame linear and private, as its headers get rewritten. */
++static int brcmf_wet_writable(struct sk_buff *skb)
++{
++	if (skb_is_nonlinear(skb) && __skb_linearize(skb))
++		return -ENOMEM;
++	if (skb_cloned(skb) && pskb_expand_head(skb, 0, 0, GFP_ATOMIC))
++		return -ENOMEM;
++	return 0;
++}
++
++/* Offset of the network header, behind at most one VLAN tag. */
++static int brcmf_wet_l3(const u8 *frame, unsigned int len, __be16 *proto)
++{
++	const struct ethhdr *eh = (const struct ethhdr *)frame;
++	unsigned int off = ETH_HLEN;
++	__be16 p = eh->h_proto;
++
++	if (p == htons(ETH_P_8021Q) || p == htons(ETH_P_8021AD)) {
++		if (len < ETH_HLEN + VLAN_HLEN)
++			return -EINVAL;
++		p = get_unaligned((__be16 *)(frame + ETH_HLEN + 2));
++		off += VLAN_HLEN;
++	}
++	*proto = p;
++	return off;
++}
++
++/* Rewrite len bytes of a checksummed payload and update the checksum. */
++static void brcmf_wet_mangle(struct sk_buff *skb, __sum16 *check, bool udp,
++			     u8 *field, const void *val, int len)
++{
++	__wsum diff;
++
++	if (skb->ip_summed != CHECKSUM_PARTIAL && !(udp && !*check)) {
++		diff = csum_sub(csum_partial(val, len, 0),
++				csum_partial(field, len, 0));
++		csum_replace_by_diff(check, diff);
++		if (udp && !*check)
++			*check = CSUM_MANGLED_0;
++	}
++	memcpy(field, val, len);
++}
++
++static bool brcmf_wet_arp_ok(const struct arphdr *ah, unsigned int len)
++{
++	return len >= sizeof(*ah) + 2 * (ETH_ALEN + 4) &&
++	       ah->ar_hrd == htons(ARPHRD_ETHER) &&
++	       ah->ar_pro == htons(ETH_P_IP) &&
++	       ah->ar_hln == ETH_ALEN && ah->ar_pln == 4;
++}
++
++static int brcmf_wet_tx_arp(struct brcmf_wet *wet, const u8 *sa, u8 *l3,
++			    unsigned int len)
++{
++	struct arphdr *ah = (struct arphdr *)l3;
++	u8 *sha = (u8 *)(ah + 1);
++	__be32 spa;
++
++	if (!brcmf_wet_arp_ok(ah, len))
++		return -EPROTONOSUPPORT;
++	spa = get_unaligned((__be32 *)(sha + ETH_ALEN));
++	if (spa)
++		brcmf_wet_learn(wet, BRCMF_WET_IPV4, &spa, sa);
++	memcpy(sha, wet->ifp->mac_addr, ETH_ALEN);
++	return 0;
++}
++
++static int brcmf_wet_tx_ip(struct brcmf_wet *wet, struct sk_buff *skb,
++			   const u8 *sa, u8 *l3, unsigned int len)
++{
++	struct iphdr *iph = (struct iphdr *)l3;
++	unsigned int ihl;
++	struct udphdr *uh;
++	u8 *bootp;
++	__be16 flags;
++
++	if (len < sizeof(*iph) || iph->version != 4)
++		return -EPROTONOSUPPORT;
++	ihl = iph->ihl * 4;
++	if (ihl < sizeof(*iph) || len < ihl)
++		return -EPROTONOSUPPORT;
++
++	if (iph->saddr && !ipv4_is_multicast(iph->saddr) &&
++	    !ipv4_is_lbcast(iph->saddr))
++		brcmf_wet_learn(wet, BRCMF_WET_IPV4, &iph->saddr, sa);
++
++	/* DHCP client to server: the reply cannot be sent to the client's
++	 * own address, which the AP does not know, so ask for a broadcast.
++	 */
++	if (iph->protocol != IPPROTO_UDP || ip_is_fragment(iph) ||
++	    len < ihl + sizeof(*uh) + BRCMF_WET_BOOTP_LEN)
++		return 0;
++	uh = (struct udphdr *)(l3 + ihl);
++	bootp = (u8 *)(uh + 1);
++	if (uh->dest != htons(67) || bootp[0] != BOOTREQUEST)
++		return 0;
++	brcmf_wet_learn(wet, BRCMF_WET_DHCP, bootp + BRCMF_WET_BOOTP_CHADDR,
++			bootp + BRCMF_WET_BOOTP_CHADDR);
++	flags = get_unaligned((__be16 *)(bootp + BRCMF_WET_BOOTP_FLAGS));
++	if (!(flags & BRCMF_WET_BOOTP_BCAST)) {
++		flags |= BRCMF_WET_BOOTP_BCAST;
++		brcmf_wet_mangle(skb, &uh->check, true,
++				 bootp + BRCMF_WET_BOOTP_FLAGS, &flags,
++				 sizeof(flags));
++	}
++	return 0;
++}
++
++static int brcmf_wet_tx_ipv6(struct brcmf_wet *wet, struct sk_buff *skb,
++			     const u8 *sa, u8 *l3, unsigned int len)
++{
++	struct ipv6hdr *ip6h = (struct ipv6hdr *)l3;
++	struct icmp6hdr *icmp6;
++	unsigned int plen, off;
++	u8 *opt;
++
++	if (len < sizeof(*ip6h) || ip6h->version != 6)
++		return -EPROTONOSUPPORT;
++
++	if (!ipv6_addr_any(&ip6h->saddr) &&
++	    !ipv6_addr_is_multicast(&ip6h->saddr))
++		brcmf_wet_learn(wet, BRCMF_WET_IPV6, &ip6h->saddr, sa);
++
++	if (ip6h->nexthdr != IPPROTO_ICMPV6)
++		return 0;
++	plen = min_t(unsigned int, ntohs(ip6h->payload_len),
++		     len - sizeof(*ip6h));
++	icmp6 = (struct icmp6hdr *)(ip6h + 1);
++	if (plen < sizeof(*icmp6))
++		return 0;
++
++	/* the link-layer address options name the host's own address */
++	switch (icmp6->icmp6_type) {
++	case NDISC_ROUTER_SOLICITATION:
++		off = 8;
++		break;
++	case NDISC_ROUTER_ADVERTISEMENT:
++		off = 16;
++		break;
++	case NDISC_NEIGHBOUR_SOLICITATION:
++	case NDISC_NEIGHBOUR_ADVERTISEMENT:
++		off = 24;
++		break;
++	case NDISC_REDIRECT:
++		off = 40;
++		break;
++	default:
++		return 0;
++	}
++	while (off + 2 <= plen) {
++		opt = (u8 *)icmp6 + off;
++		if (!opt[1] || off + opt[1] * 8 > plen)
++			break;
++		if ((opt[0] == ND_OPT_SOURCE_LL_ADDR ||
++		     opt[0] == ND_OPT_TARGET_LL_ADDR) && opt[1] == 1)
++			brcmf_wet_mangle(skb, &icmp6->icmp6_cksum, false,
++					 opt + 2, wet->ifp->mac_addr,
++					 ETH_ALEN);
++		off += opt[1] * 8;
++	}
++	return 0;
++}
++
++static int brcmf_wet_do_tx(struct brcmf_wet *wet, struct sk_buff *skb)
++{
++	struct brcmf_if *ifp = wet->ifp;
++	u8 sa[ETH_ALEN] __aligned(2);
++	__be16 proto;
++	int off, ret;
++
++	if (ether_addr_equal(((struct ethhdr *)skb->data)->h_source,
++			     ifp->mac_addr))
++		return 0;
++	if (brcmf_wet_writable(skb))
++		return -ENOMEM;
++
++	ether_addr_copy(sa, ((struct ethhdr *)skb->data)->h_source);
++	off = brcmf_wet_l3(skb->data, skb->len, &proto);
++	if (off < 0)
++		return off;
++
++	switch (proto) {
++	case htons(ETH_P_ARP):
++		ret = brcmf_wet_tx_arp(wet, sa, skb->data + off,
++				       skb->len - off);
++		break;
++	case htons(ETH_P_IP):
++		ret = brcmf_wet_tx_ip(wet, skb, sa, skb->data + off,
++				      skb->len - off);
++		break;
++	case htons(ETH_P_IPV6):
++		ret = brcmf_wet_tx_ipv6(wet, skb, sa, skb->data + off,
++					skb->len - off);
++		break;
++	default:
++		/* the AP would drop a frame from an unknown source anyway */
++		ret = -EPROTONOSUPPORT;
++		break;
++	}
++	if (ret)
++		return ret;
++
++	ether_addr_copy(((struct ethhdr *)skb->data)->h_source, ifp->mac_addr);
++	atomic_long_inc(&wet->tx);
++	return 0;
++}
++
++int brcmf_wet_tx(struct brcmf_if *ifp, struct sk_buff *skb)
++{
++	struct brcmf_wet *wet;
++	int ret = 0;
++
++	rcu_read_lock();
++	wet = rcu_dereference(ifp->wet);
++	if (wet) {
++		ret = brcmf_wet_do_tx(wet, skb);
++		if (ret)
++			atomic_long_inc(&wet->tx_drop);
++	}
++	rcu_read_unlock();
++	return ret;
++}
++
++/* Look up the host for a unicast frame to the station's address. */
++static bool brcmf_wet_rx_dest(struct brcmf_wet *wet, u8 *frame,
++			      unsigned int len, u8 *da)
++{
++	struct brcmf_wet_entry *e = NULL;
++	struct ipv6hdr *ip6h;
++	struct iphdr *iph;
++	struct arphdr *ah;
++	struct udphdr *uh;
++	unsigned int ihl;
++	__be16 proto;
++	__be32 tpa;
++	u8 *bootp;
++	int off;
++
++	off = brcmf_wet_l3(frame, len, &proto);
++	if (off < 0)
++		return false;
++	len -= off;
++
++	switch (proto) {
++	case htons(ETH_P_ARP):
++		ah = (struct arphdr *)(frame + off);
++		if (!brcmf_wet_arp_ok(ah, len))
++			return false;
++		tpa = get_unaligned((__be32 *)((u8 *)(ah + 1) + 2 * ETH_ALEN +
++					       4));
++		e = brcmf_wet_find(wet, BRCMF_WET_IPV4, &tpa);
++		if (!e)
++			break;
++		ether_addr_copy(da, e->mac);
++		/* the target hardware address of a reply is the station's */
++		if (ah->ar_op == htons(ARPOP_REPLY))
++			memcpy((u8 *)(ah + 1) + ETH_ALEN + 4, da, ETH_ALEN);
++		return true;
++	case htons(ETH_P_IP):
++		iph = (struct iphdr *)(frame + off);
++		if (len < sizeof(*iph))
++			return false;
++		if (ipv4_is_multicast(iph->daddr)) {
++			/* the AP converted a multicast frame to unicast */
++			ip_eth_mc_map(iph->daddr, (char *)da);
++			return true;
++		}
++		e = brcmf_wet_find(wet, BRCMF_WET_IPV4, &iph->daddr);
++		if (e)
++			break;
++		/* a DHCP reply to a client that has no address yet */
++		ihl = iph->ihl * 4;
++		if (iph->protocol != IPPROTO_UDP || ihl < sizeof(*iph) ||
++		    len < ihl + sizeof(*uh) + BRCMF_WET_BOOTP_LEN)
++			return false;
++		uh = (struct udphdr *)((u8 *)iph + ihl);
++		bootp = (u8 *)(uh + 1);
++		if (uh->dest != htons(68) || bootp[0] != BOOTREPLY)
++			return false;
++		e = brcmf_wet_find(wet, BRCMF_WET_DHCP,
++				   bootp + BRCMF_WET_BOOTP_CHADDR);
++		break;
++	case htons(ETH_P_IPV6):
++		ip6h = (struct ipv6hdr *)(frame + off);
++		if (len < sizeof(*ip6h))
++			return false;
++		if (ipv6_addr_is_multicast(&ip6h->daddr)) {
++			ipv6_eth_mc_map(&ip6h->daddr, (char *)da);
++			return true;
++		}
++		e = brcmf_wet_find(wet, BRCMF_WET_IPV6, &ip6h->daddr);
++		break;
++	default:
++		return false;
++	}
++	if (!e)
++		return false;
++	ether_addr_copy(da, e->mac);
++	return true;
++}
++
++void brcmf_wet_rx(struct brcmf_if *ifp, struct sk_buff *skb)
++{
++	struct brcmf_wet *wet;
++	struct ethhdr *eh;
++	unsigned int len;
++	u8 da[ETH_ALEN] __aligned(2);
++
++	rcu_read_lock();
++	wet = rcu_dereference(ifp->wet);
++	if (!wet)
++		goto out;
++
++	eh = eth_hdr(skb);
++	if (!ether_addr_equal(eh->h_dest, ifp->mac_addr))
++		goto out;
++	if (brcmf_wet_writable(skb))
++		goto out;
++	eh = eth_hdr(skb);
++	len = skb->len + (skb->data - (u8 *)eh);
++
++	if (!brcmf_wet_rx_dest(wet, (u8 *)eh, len, da)) {
++		atomic_long_inc(&wet->rx_miss);
++		goto out;
++	}
++	ether_addr_copy(eh->h_dest, da);
++	atomic_long_inc(&wet->rx);
++
++	if (is_multicast_ether_addr(da))
++		skb->pkt_type = PACKET_MULTICAST;
++	else if (!ether_addr_equal(da, ifp->ndev->dev_addr))
++		skb->pkt_type = PACKET_OTHERHOST;
++out:
++	rcu_read_unlock();
++}
++
++static int brcmf_wet_show(struct seq_file *s, void *data)
++{
++	struct brcmf_pub *drvr = s->private;
++	struct brcmf_wet_entry *e;
++	struct brcmf_wet *wet;
++	struct brcmf_if *ifp;
++	int i, b;
++
++	rcu_read_lock();
++	for (i = 0; i < BRCMF_MAX_IFS; i++) {
++		ifp = READ_ONCE(drvr->iflist[i]);
++		if (!ifp || !ifp->ndev)
++			continue;
++		wet = rcu_dereference(ifp->wet);
++		if (!wet)
++			continue;
++		seq_printf(s, "%s %pM: %u entries, tx %ld rx %ld tx_drop %ld rx_miss %ld full %ld\n",
++			   ifp->ndev->name, ifp->mac_addr, wet->count,
++			   atomic_long_read(&wet->tx), atomic_long_read(&wet->rx),
++			   atomic_long_read(&wet->tx_drop),
++			   atomic_long_read(&wet->rx_miss),
++			   atomic_long_read(&wet->full));
++		for (b = 0; b < ARRAY_SIZE(wet->hash); b++)
++			hlist_for_each_entry_rcu(e, &wet->hash[b], node) {
++				unsigned int age = (jiffies - e->seen) / HZ;
++
++				if (e->kind == BRCMF_WET_IPV4)
++					seq_printf(s, "  ipv4 %pI4 %pM %us\n",
++						   &e->key.v4, e->mac, age);
++				else if (e->kind == BRCMF_WET_IPV6)
++					seq_printf(s, "  ipv6 %pI6c %pM %us\n",
++						   &e->key.v6, e->mac, age);
++				else
++					seq_printf(s, "  dhcp %pM %us\n",
++						   e->mac, age);
++			}
++	}
++	rcu_read_unlock();
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(brcmf_wet);
++
++static void brcmf_wet_debugfs(struct brcmf_pub *drvr)
++{
++	struct dentry *dir = drvr->wiphy->debugfsdir, *d;
++
++	if (IS_ERR_OR_NULL(dir))
++		return;
++	d = debugfs_lookup("wet", dir);
++	if (d) {
++		dput(d);
++		return;
++	}
++	debugfs_create_file("wet", 0444, dir, drvr, &brcmf_wet_fops);
++}
++
++static void brcmf_wet_free(struct brcmf_wet *wet)
++{
++	struct brcmf_wet_entry *e;
++	struct hlist_node *tmp;
++	int i;
++
++	cancel_delayed_work_sync(&wet->gc);
++	spin_lock_bh(&wet->lock);
++	for (i = 0; i < ARRAY_SIZE(wet->hash); i++)
++		hlist_for_each_entry_safe(e, tmp, &wet->hash[i], node) {
++			hlist_del_rcu(&e->node);
++			kfree_rcu(e, rcu);
++		}
++	wet->count = 0;
++	spin_unlock_bh(&wet->lock);
++	kfree_rcu(wet, rcu);
++}
++
++/**
++ * brcmf_wet_detach() - drop the translation state of a removed interface.
++ *
++ * @ifp: interface that is going away; the firmware is not told.
++ */
++void brcmf_wet_detach(struct brcmf_if *ifp)
++{
++	struct brcmf_wet *wet = rcu_dereference_protected(ifp->wet, true);
++
++	if (!wet)
++		return;
++	RCU_INIT_POINTER(ifp->wet, NULL);
++	brcmf_wet_free(wet);
++}
++
++/**
++ * brcmf_wet_set() - turn MAC address translation on or off.
++ *
++ * @ifp: station interface.
++ * @enable: new state.
++ *
++ * Called with the RTNL held.
++ *
++ * Return: 0 on success, -ENOMEM.
++ */
++int brcmf_wet_set(struct brcmf_if *ifp, bool enable)
++{
++	struct brcmf_wet *wet = rtnl_dereference(ifp->wet);
++	struct brcmf_pub *drvr = ifp->drvr;
++	int i, err;
++
++	if (!!wet == enable)
++		return 0;
++
++	if (!enable) {
++		RCU_INIT_POINTER(ifp->wet, NULL);
++		brcmf_wet_free(wet);
++	} else {
++		wet = kzalloc_obj(*wet);
++		if (!wet)
++			return -ENOMEM;
++		wet->ifp = ifp;
++		spin_lock_init(&wet->lock);
++		for (i = 0; i < ARRAY_SIZE(wet->hash); i++)
++			INIT_HLIST_HEAD(&wet->hash[i]);
++		INIT_DELAYED_WORK(&wet->gc, brcmf_wet_gc);
++		schedule_delayed_work(&wet->gc, BRCMF_WET_GC_INTERVAL);
++		rcu_assign_pointer(ifp->wet, wet);
++		brcmf_wet_debugfs(drvr);
++	}
++
++	/* The vendor driver sets this together with its host translation.
++	 * Older firmware may not have it, which does not matter here.
++	 */
++	if (drvr->bus_if->state == BRCMF_BUS_UP) {
++		err = brcmf_fil_iovar_int_set(ifp, "wet_enab", enable);
++		if (err)
++			brcmf_dbg(INFO, "%s: wet_enab %d failed: %d\n",
++				  ifp->ndev ? ifp->ndev->name : "?", enable,
++				  err);
++	}
++
++	brcmf_dbg(INFO, "%s: WET %s\n", ifp->ndev ? ifp->ndev->name : "?",
++		  enable ? "on" : "off");
++	return 0;
++}
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.h
+new file mode 100644
+index 000000000..9e853b8e5
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wet.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: ISC */
++/*
++ * Wireless Ethernet bridging (WET) for brcmfmac station interfaces.
++ */
++#ifndef BRCMFMAC_WET_H
++#define BRCMFMAC_WET_H
++
++struct brcmf_if;
++struct brcmf_pub;
++struct sk_buff;
++
++int brcmf_wet_set(struct brcmf_if *ifp, bool enable);
++void brcmf_wet_detach(struct brcmf_if *ifp);
++int brcmf_wet_tx(struct brcmf_if *ifp, struct sk_buff *skb);
++void brcmf_wet_rx(struct brcmf_if *ifp, struct sk_buff *skb);
++
++#endif /* BRCMFMAC_WET_H */
+-- 
+2.43.0
+

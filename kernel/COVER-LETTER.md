@@ -1,13 +1,13 @@
 # Cover letter draft for the RAX50v2 series
 
-Template for `[PATCH 00/17]` when the series, or parts of it, is sent
+Template for `[PATCH 00/18]` when the series, or parts of it, is sent
 upstream. The submitter adds their own `Signed-off-by:` to every patch
 (`git format-patch --signoff`) and fills in the From: line. An AI must not
 sign off; see `Documentation/process/coding-assistants.rst`.
 
 ---
 
-Subject: [PATCH 00/17] Netgear RAX50v2 (BCM6750) support: boot, Ethernet, switch, USB, PCIe, BCM6715 Wi-Fi
+Subject: [PATCH 00/18] Netgear RAX50v2 (BCM6750) support: boot, Ethernet, switch, USB, PCIe, BCM6715 Wi-Fi
 
 This series adds support for the Netgear Nighthawk AX6 (RAX50v2), a
 router built on the Broadcom BCM6750 (BCM63178 family, 3x Cortex-A7)
@@ -21,7 +21,8 @@ with a BCM6715 802.11ax radio on PCIe:
  - BCM63178 support in bcm_sf2, the brcm-usb PHY and pcie-brcmstb (6-8)
  - the board device tree (9)
  - BCM6715 support in brcmfmac, split by area, with the device IDs last
-   (10-16), and 160 MHz with firmware DFS (17)
+   (10-16), 160 MHz with firmware DFS (17), and bridging of station
+   interfaces by MAC address translation (18)
 
 ## How it was made (generated-content.rst)
 
@@ -41,7 +42,7 @@ the patches to kernel standards and split them". The assistant:
  - ran the builds and the tests on the router, with the submitter
    flashing images and connecting client devices.
 
-All 17 patches are affected in full.
+All 18 patches are affected in full.
 
 ## Testing
 
@@ -62,6 +63,10 @@ On a Netgear RAX50v2 running OpenWrt 25.12 on this kernel:
  - 17: the 160 MHz capabilities and a firmware-DFS access point on
    channel 36 (60 s CAC, then beaconing at 160 MHz). A 160 MHz client and
    a real radar event are not tested.
+ - 18: with brcmfmac.wet=1 and 4addr on the uplink station, the station
+   in a Linux bridge whose MAC differs from its own: the bridge got its
+   own DHCP lease from the access point and reached the gateway and the
+   Internet (ICMP, DNS, HTTP). IPv6 is not tested (no IPv6 upstream).
  - Every brcmfmac and SYSTEMPORT patch builds on its own with -Werror.
    checkpatch --strict notes that remain are listed in DEVELOPMENT.md.
 

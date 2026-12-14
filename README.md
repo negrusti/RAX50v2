@@ -34,6 +34,7 @@ bottom of the router says "RAX50v2" on v2 units. The image checks the board ID, 
 | 5 GHz Wi-Fi: access point, client (station), both at once | works, 802.11ax (HE) at 80 MHz |
 | 5 GHz 160 MHz | experimental: advertised; an access point at 160 MHz needs the DFS option, see Limitations |
 | Monitor mode | works |
+| 5 GHz client bridging (WET: the uplink station in a bridge, LAN hosts on the upstream network) | experimental, **not in the image yet**: kernel patch 18, `brcmfmac.wet=1`, then 4addr on the station (`iw dev <sta> set 4addr on`, tested; OpenWrt `option wds '1'` should do the same, untested); IPv4 tested |
 | Saved settings, factory reset | in testing (UBIFS overlay on the NAND) |
 | Firmware upgrades from LuCI / `sysupgrade`, with "keep settings" | in testing; the previous firmware stays as a fallback |
 | Wi-Fi country / regulatory domain, selectable in LuCI (default Panama, `PA`): channels follow the country; the firmware stays on its world setting | works, see First steps |
