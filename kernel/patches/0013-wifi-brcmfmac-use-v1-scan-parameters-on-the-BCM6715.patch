@@ -1,0 +1,34 @@
+From f0060979cb55088536c48c483634cb4a4c6b6a7e Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:51 +0000
+Subject: [PATCH 13/16] wifi: brcmfmac: use v1 scan parameters on the BCM6715
+
+The BCM6715 BCA firmware reports scan_ver 2, but means the v1 scan
+parameters extended to 80 bytes rather than brcmfmac's v2 layout, and
+rejects the latter. It accepts the v1 layout, so clear
+BRCMF_FEAT_SCAN_V2 for this chip.
+---
+ drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+index cc19e5e7e..01b7994ce 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -342,6 +342,13 @@ void brcmf_feat_attach(struct brcmf_pub *drvr)
+ 
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_FWSUP, "sup_wpa");
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_SCAN_V2, "scan_ver");
++	/*
++	 * BCA 17.10 (BCM6715): scan_ver 2 means v1 scan params extended to
++	 * 80 bytes (dhd wl_run_escan), not brcmfmac's v2 layout; the firmware
++	 * rejects the latter. Use v1, which it accepts as stock dhd's fallback.
++	 */
++	if (drvr->bus_if->chip == BRCM_CC_6715_CHIP_ID)
++		drvr->feat_flags &= ~BIT(BRCMF_FEAT_SCAN_V2);
+ 
+ 	brcmf_feat_wlc_version_overrides(drvr);
+ 	brcmf_feat_firmware_overrides(drvr);
+-- 
+2.43.0
+

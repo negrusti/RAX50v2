@@ -1,0 +1,6 @@
+rfkill
+bluetooth
+btusb
+rfcomm
+bnep
+hidp

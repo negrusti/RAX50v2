@@ -1,0 +1,78 @@
+From 9ddf23bf0b9be5fde05a838569b69ae402c3122c Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:51 +0000
+Subject: [PATCH 12/16] wifi: brcmfmac: bca: enable firmware events above 127
+
+BCA firmware only takes event numbers 0 to 127 through the "event_msgs"
+iovar. Higher ones, such as WLC_E_HWA_EVENT (181) that starts RX on the
+BCM6715, have to be enabled through "event_msgs_ext". Implement the
+activate_events vendor op for BCA with it.
+---
+ .../broadcom/brcm80211/brcmfmac/bca/core.c    | 39 +++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/core.c
+index 6cb8343da..ed80e6b36 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bca/core.c
+@@ -8,6 +8,8 @@
+ #include <bus.h>
+ #include <fwvid.h>
+ #include <feature.h>
++#include <fweh.h>
++#include <fwil.h>
+ 
+ #include "vops.h"
+ 
+@@ -19,6 +21,42 @@ static void brcmf_bca_feat_attach(struct brcmf_if *ifp)
+ 	ifp->drvr->feat_flags &= ~BIT(BRCMF_FEAT_SAE);
+ }
+ 
++/*
++ * BCA firmware takes only events 0..127 through "event_msgs"; higher ones,
++ * e.g. WLC_E_HWA_EVENT (181) that starts HWA RX, need "event_msgs_ext"
++ * (dhd_preinit_ioctls: ver 1, command 3 = set mask, len 26).
++ */
++#define BRCMF_BCA_EVENTMSGS_VER		1
++#define BRCMF_BCA_EVENTMSGS_SET_MASK	3
++#define BRCMF_BCA_EVENTMSGS_LEN		26
++
++struct brcmf_bca_eventmsgs_ext {
++	u8 ver;
++	u8 command;
++	u8 len;
++	u8 maxgetsize;
++	u8 mask[BRCMF_BCA_EVENTMSGS_LEN];
++};
++
++static int brcmf_bca_activate_events(struct brcmf_if *ifp)
++{
++	struct brcmf_fweh_info *fweh = ifp->drvr->fweh;
++	struct brcmf_bca_eventmsgs_ext msg = {
++		.ver = BRCMF_BCA_EVENTMSGS_VER,
++		.command = BRCMF_BCA_EVENTMSGS_SET_MASK,
++		.len = BRCMF_BCA_EVENTMSGS_LEN,
++	};
++	int err;
++
++	memcpy(msg.mask, fweh->event_mask,
++	       min_t(u32, fweh->event_mask_len, BRCMF_BCA_EVENTMSGS_LEN));
++	err = brcmf_fil_iovar_data_set(ifp, "event_msgs_ext", &msg,
++				       sizeof(msg));
++	if (err)
++		pr_err("brcmfmac: event_msgs_ext failed (%d)\n", err);
++	return err;
++}
++
+ static int brcmf_bca_alloc_fweh_info(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_fweh_info *fweh;
+@@ -35,4 +73,5 @@ static int brcmf_bca_alloc_fweh_info(struct brcmf_pub *drvr)
+ const struct brcmf_fwvid_ops brcmf_bca_ops = {
+ 	.feat_attach = brcmf_bca_feat_attach,
+ 	.alloc_fweh_info = brcmf_bca_alloc_fweh_info,
++	.activate_events = brcmf_bca_activate_events,
+ };
+-- 
+2.43.0
+

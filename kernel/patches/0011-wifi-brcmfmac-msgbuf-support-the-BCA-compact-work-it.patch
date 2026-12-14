@@ -1,0 +1,995 @@
+From 41527735a3daddbd4ad47c4dd20524af85eeefa9 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:50 +0000
+Subject: [PATCH 11/16] wifi: brcmfmac: msgbuf: support the BCA compact work
+ items
+
+Firmware of Broadcom's BCA router branch (17.10) for the BCM6715 uses
+compact work items (CWI) on the data rings instead of the msgbuf v7
+layout:
+
+ - TxPost items are 28 or 32 bytes, carry the interface index and
+   priority in one word and can require the host to build the 802.3
+   header with LLC/SNAP.
+ - Completion rings carry no message type, so the ring decides how an
+   item is handled, and TX completions carry only the flow ID.
+ - RX only starts once the host has answered WLC_E_HWA_EVENT;
+   brcmf_msgbuf_bca_hwa_event() does that and is registered by cfg80211
+   in a later patch.
+
+The bus selects these formats through the new bca_flags field of struct
+brcmf_bus_msgbuf. Nothing sets it yet, so existing devices are not
+affected.
+
+Raw 802.11 RX completions are only passed to a monitor interface when
+the experimental bca_monitor_capture module parameter is set; the
+monitor interface then uses firmware monitor mode 1.
+---
+ .../broadcom/brcm80211/brcmfmac/bus.h         |   5 +
+ .../broadcom/brcm80211/brcmfmac/core.c        |   3 +-
+ .../broadcom/brcm80211/brcmfmac/msgbuf.c      | 479 ++++++++++++++++--
+ .../broadcom/brcm80211/brcmfmac/msgbuf.h      |  12 +
+ 4 files changed, 452 insertions(+), 47 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+index 9371c1489..83a874cb7 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -130,8 +130,13 @@ struct brcmf_bus_msgbuf {
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
++	u32 bca_flags;		/* BRCMF_BUS_BCA_*: BCA PCIe IPC work items */
+ };
+ 
++#define BRCMF_BUS_BCA_CWI		BIT(0)	/* compact work items */
++#define BRCMF_BUS_BCA_TXPOST32		BIT(1)	/* 32-byte TxPost, hdr at 16 */
++#define BRCMF_BUS_BCA_8023		BIT(2)	/* host builds 802.3+SNAP */
++
+ 
+ /**
+  * struct brcmf_bus_stats - bus statistic counters.
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+index a3d662348..62bc17f06 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -24,6 +24,7 @@
+ #include "p2p.h"
+ #include "pno.h"
+ #include "cfg80211.h"
++#include "msgbuf.h"
+ #include "fwil.h"
+ #include "feature.h"
+ #include "proto.h"
+@@ -717,7 +718,7 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+ 		return -EEXIST;
+ 	}
+ 
+-	monitor = 3;
++	monitor = brcmf_bca_monitor_capture_enabled(drvr) ? 1 : 3;
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+ 	if (err)
+ 		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+index ff47d4827..3ca248a28 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -8,10 +8,16 @@
+  * For certain dcmd codes, the dongle interprets string data from the host.
+  ******************************************************************************/
+ 
++#include <linux/atomic.h>
++#include <linux/crc32.h>
++#include <linux/moduleparam.h>
+ #include <linux/types.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/unaligned.h>
++#include <net/ieee80211_radiotap.h>
+ 
++#include <brcm_hw_ids.h>
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
+ 
+@@ -20,11 +26,11 @@
+ #include "proto.h"
+ #include "msgbuf.h"
+ #include "commonring.h"
++#include "fwil.h"
+ #include "flowring.h"
+ #include "bus.h"
+ #include "tracepoint.h"
+ 
+-
+ #define MSGBUF_IOCTL_RESP_TIMEOUT		msecs_to_jiffies(2000)
+ 
+ #define MSGBUF_TYPE_GEN_STATUS			0x1
+@@ -226,6 +232,165 @@ struct brcmf_msgbuf_work_item {
+ 	u8 da[ETH_ALEN];
+ };
+ 
++/*
++ * BCA PCIe IPC compact work items (CWI, item type 1; TxPost type 2 when the
++ * dongle sets IPC flag 0x800000). No common header: the ring says what
++ * an item is. Layouts from Broadcom dhd 17.10 dhd_prot_txdata /
++ * dhd_prot_rxbuf_post / dhd_prot_process_{tx,rx}cpln.
++ */
++struct msgbuf_bca_cwi_rxpost {
++	__le32 pktid;
++	__le32 data_buf_addr_lo;
++};
++
++struct msgbuf_bca_cwi_rxcpl {
++	u8 ifidx_flags;		/* ifidx in bits 0..4, flags in bits 5..7 */
++	u8 data_offset;
++	__le16 data_len;
++	__le32 pktid;
++};
++
++#define BRCMF_BCA_CWI_RXCPL_IFIDX(x)	((x) & 0x1f)
++#define BRCMF_BCA_CWI_RXCPL_D11		(2 << 5)	/* raw 802.11 frame */
++#define BRCMF_BCA_6715_MONITOR_OFFSET	77
++
++static bool bca_monitor_diag;
++static bool bca_monitor_capture;
++static atomic_t bca_rxcpl_flags[8];
++static atomic_t bca_d11_payloads;
++static atomic_t bca_d11_beacons;
++module_param(bca_monitor_diag, bool, 0644);
++MODULE_PARM_DESC(bca_monitor_diag, "Count BCA RX completion types for monitor diagnostics");
++module_param(bca_monitor_capture, bool, 0444);
++MODULE_PARM_DESC(bca_monitor_capture, "Enable experimental BCM6715 monitor capture");
++
++bool brcmf_bca_monitor_capture_enabled(struct brcmf_pub *drvr)
++{
++	struct brcmf_bus *bus = drvr->bus_if;
++
++	return bca_monitor_capture && bus->chip == BRCM_CC_6715_CHIP_ID &&
++	       bus->fwvid == BRCMF_FWVENDOR_BCA && bus->msgbuf &&
++	       (bus->msgbuf->bca_flags & BRCMF_BUS_BCA_CWI);
++}
++
++static int brcmf_bca_monitor_stats_get(char *buf, const struct kernel_param *kp)
++{
++	int counts[8], total = 0;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(counts); i++) {
++		counts[i] = atomic_read(&bca_rxcpl_flags[i]);
++		total += counts[i];
++	}
++	return scnprintf(buf, PAGE_SIZE,
++			 "total=%d flags=%d,%d,%d,%d,%d,%d,%d,%d raw=%d payloads=%d beacons=%d\n",
++			 total, counts[0], counts[1], counts[2], counts[3],
++			 counts[4], counts[5], counts[6], counts[7],
++			 counts[2] + counts[3] + counts[6] + counts[7],
++			 atomic_read(&bca_d11_payloads),
++			 atomic_read(&bca_d11_beacons));
++}
++
++static const struct kernel_param_ops brcmf_bca_monitor_stats_ops = {
++	.get = brcmf_bca_monitor_stats_get,
++};
++module_param_cb(bca_monitor_stats, &brcmf_bca_monitor_stats_ops, NULL, 0444);
++
++static void brcmf_bca_diag_beacon(struct sk_buff *skb)
++{
++	unsigned int len = skb_headlen(skb);
++	unsigned int offset;
++	bool has_fcs;
++	const u8 *hdr;
++
++	/* Search the diagnostic payload for an infrastructure beacon header. */
++	for (offset = 0; offset < 128 && offset + 40 <= len; offset++) {
++		hdr = skb->data + offset;
++		if (get_unaligned_le16(hdr) != 0x0080 ||
++		    get_unaligned_le32(hdr + 4) != U32_MAX ||
++		    get_unaligned_le16(hdr + 8) != U16_MAX ||
++		    memcmp(hdr + 10, hdr + 16, ETH_ALEN) ||
++		    (hdr[16] & 1))
++			continue;
++		if (atomic_inc_return(&bca_d11_beacons) <= 12) {
++			has_fcs = ~crc32_le(~0, hdr, len - offset - 4) ==
++				  get_unaligned_le32(skb->data + len - 4);
++			brcmf_info("BCA monitor beacon offset=%u len=%u bssid=%pM fcs=%d prefix=%*ph\n",
++				   offset, len, hdr + 16, has_fcs,
++				   min_t(unsigned int, offset, 32), skb->data);
++		}
++		return;
++	}
++}
++
++static void brcmf_bca_monitor_rx(struct brcmf_pub *drvr, struct sk_buff *skb)
++{
++	struct ieee80211_radiotap_header *rtap;
++	const unsigned int rtap_len = sizeof(*rtap) + 1;
++	unsigned int frame_len;
++	struct brcmf_if *ifp;
++	const u8 *frame;
++
++	/* This firmware revision prepends a vendor header and retains the FCS.
++	 * Accept only the observed layout with a valid FCS.
++	 */
++	if (skb_is_nonlinear(skb) ||
++	    skb_headlen(skb) < BRCMF_BCA_6715_MONITOR_OFFSET + 10 + 4)
++		goto drop;
++	frame = skb->data + BRCMF_BCA_6715_MONITOR_OFFSET;
++	frame_len = skb_headlen(skb) - BRCMF_BCA_6715_MONITOR_OFFSET;
++	if ((frame[0] & 3) ||
++	    ~crc32_le(~0, frame, frame_len - 4) !=
++	    get_unaligned_le32(frame + frame_len - 4))
++		goto drop;
++
++	rcu_read_lock();
++	/* pairs with smp_store_release() in brcmf_mon_add_vif() */
++	ifp = smp_load_acquire(&drvr->mon_if);
++	if (!ifp) {
++		rcu_read_unlock();
++		goto drop;
++	}
++
++	skb_pull(skb, BRCMF_BCA_6715_MONITOR_OFFSET);
++	rtap = skb_push(skb, rtap_len);
++	memset(rtap, 0, rtap_len);
++	rtap->it_len = cpu_to_le16(rtap_len);
++	rtap->it_present = cpu_to_le32(BIT(IEEE80211_RADIOTAP_FLAGS));
++	((u8 *)rtap)[sizeof(*rtap)] = IEEE80211_RADIOTAP_F_FCS;
++
++	skb->dev = ifp->ndev;
++	skb_reset_mac_header(skb);
++	skb->pkt_type = PACKET_OTHERHOST;
++	skb->protocol = htons(ETH_P_802_2);
++	brcmf_netif_rx(ifp, skb);
++	rcu_read_unlock();
++	return;
++
++drop:
++	brcmu_pkt_buf_free_skb(skb);
++}
++
++struct msgbuf_bca_cwi_txcpl {
++	__le32 pktid;
++	__le32 rsvd;
++};
++
++#define BRCMF_BCA_CWI_TXCPL_SKIP	0xdeadbeaf
++
++struct msgbuf_bca_cwi_txpost {
++	__le32 pktid;
++	__le32 info;		/* ifidx 0..4, prio 5..7, 0x200, len 16..31 */
++	__le32 data_buf_addr_lo;
++	__le32 rsvd;		/* TxPost type 2 only */
++	u8 txhdr[ETH_HLEN];
++	u8 pad[2];
++};
++
++#define BRCMF_BCA_CWI_TXPOST_INFO(ifidx, prio, len) \
++	(((ifidx) & 0x1f) | ((prio) & 7) << 5 | 0x200 | (u32)(len) << 16)
++#define BRCMF_BCA_8023_HLEN		8	/* LLC/SNAP added before type */
++
+ struct brcmf_msgbuf {
+ 	struct brcmf_pub *drvr;
+ 
+@@ -241,6 +406,7 @@ struct brcmf_msgbuf {
+ 	u32 max_rxbufpost;
+ 	u16 rx_metadata_offset;
+ 	u32 rxbufpost;
++	u32 bca_flags;		/* BRCMF_BUS_BCA_* */
+ 
+ 	u32 max_ioctlrespbuf;
+ 	u32 cur_ioctlrespbuf;
+@@ -278,6 +444,8 @@ struct brcmf_msgbuf {
+ struct brcmf_msgbuf_pktid {
+ 	atomic_t  allocated;
+ 	u16 data_offset;
++	u16 flowid;	/* BCA CWI TxCpl carries neither flowring nor ifidx */
++	u8 ifidx;
+ 	struct sk_buff *skb;
+ 	dma_addr_t physaddr;
+ };
+@@ -291,7 +459,6 @@ struct brcmf_msgbuf_pktids {
+ 
+ static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf);
+ 
+-
+ static struct brcmf_msgbuf_pktids *
+ brcmf_msgbuf_init_pktids(u32 nr_array_entries,
+ 			 enum dma_data_direction direction)
+@@ -315,7 +482,6 @@ brcmf_msgbuf_init_pktids(u32 nr_array_entries,
+ 	return pktids;
+ }
+ 
+-
+ static int
+ brcmf_msgbuf_alloc_pktid(struct device *dev,
+ 			 struct brcmf_msgbuf_pktids *pktids,
+@@ -363,7 +529,6 @@ brcmf_msgbuf_alloc_pktid(struct device *dev,
+ 	return 0;
+ }
+ 
+-
+ static struct sk_buff *
+ brcmf_msgbuf_get_pktid(struct device *dev, struct brcmf_msgbuf_pktids *pktids,
+ 		       u32 idx)
+@@ -391,7 +556,6 @@ brcmf_msgbuf_get_pktid(struct device *dev, struct brcmf_msgbuf_pktids *pktids,
+ 	return NULL;
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_release_array(struct device *dev,
+ 			   struct brcmf_msgbuf_pktids *pktids)
+@@ -417,7 +581,6 @@ brcmf_msgbuf_release_array(struct device *dev,
+ 	kfree(pktids);
+ }
+ 
+-
+ static void brcmf_msgbuf_release_pktids(struct brcmf_msgbuf *msgbuf)
+ {
+ 	if (msgbuf->rx_pktids)
+@@ -428,7 +591,6 @@ static void brcmf_msgbuf_release_pktids(struct brcmf_msgbuf *msgbuf)
+ 					   msgbuf->tx_pktids);
+ }
+ 
+-
+ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
+ 				 uint cmd, void *buf, uint len)
+ {
+@@ -474,7 +636,6 @@ static int brcmf_msgbuf_tx_ioctl(struct brcmf_pub *drvr, int ifidx,
+ 	return err;
+ }
+ 
+-
+ static int brcmf_msgbuf_ioctl_resp_wait(struct brcmf_msgbuf *msgbuf)
+ {
+ 	return wait_event_timeout(msgbuf->ioctl_resp_wait,
+@@ -482,14 +643,12 @@ static int brcmf_msgbuf_ioctl_resp_wait(struct brcmf_msgbuf *msgbuf)
+ 				  MSGBUF_IOCTL_RESP_TIMEOUT);
+ }
+ 
+-
+ static void brcmf_msgbuf_ioctl_resp_wake(struct brcmf_msgbuf *msgbuf)
+ {
+ 	msgbuf->ctl_completed = true;
+ 	wake_up(&msgbuf->ioctl_resp_wait);
+ }
+ 
+-
+ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 				   uint cmd, void *buf, uint len, int *fwerr)
+ {
+@@ -527,14 +686,12 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_msgbuf_set_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 				 uint cmd, void *buf, uint len, int *fwerr)
+ {
+ 	return brcmf_msgbuf_query_dcmd(drvr, ifidx, cmd, buf, len, fwerr);
+ }
+ 
+-
+ static int brcmf_msgbuf_hdrpull(struct brcmf_pub *drvr, bool do_fws,
+ 				struct sk_buff *skb, struct brcmf_if **ifp)
+ {
+@@ -545,6 +702,15 @@ static void brcmf_msgbuf_rxreorder(struct brcmf_if *ifp, struct sk_buff *skb)
+ {
+ }
+ 
++static u16 brcmf_msgbuf_txflow_itemsize(struct brcmf_msgbuf *msgbuf)
++{
++	if (!(msgbuf->bca_flags & BRCMF_BUS_BCA_CWI))
++		return BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++	if (msgbuf->bca_flags & BRCMF_BUS_BCA_TXPOST32)
++		return sizeof(struct msgbuf_bca_cwi_txpost);
++	return sizeof(struct msgbuf_bca_cwi_txpost) - 4;
++}
++
+ static void
+ brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ {
+@@ -553,7 +719,8 @@ brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ 
+ 	brcmf_dbg(MSGBUF, "Removing flowring %d\n", flowid);
+ 
+-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM *
++		 brcmf_msgbuf_txflow_itemsize(msgbuf);
+ 	dma_buf = msgbuf->flowrings[flowid]->buf_addr;
+ 	dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+ 			  msgbuf->flowring_dma_handle[flowid]);
+@@ -583,7 +750,6 @@ static bool brcmf_msgbuf_get_flowid(struct brcmf_msgbuf *msgbuf,
+ 	return true;
+ }
+ 
+-
+ static struct brcmf_msgbuf_work_item *
+ brcmf_msgbuf_dequeue_work(struct brcmf_msgbuf *msgbuf)
+ {
+@@ -601,7 +767,6 @@ brcmf_msgbuf_dequeue_work(struct brcmf_msgbuf *msgbuf)
+ 	return work;
+ }
+ 
+-
+ static u32
+ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 				    struct brcmf_msgbuf_work_item *work)
+@@ -617,7 +782,8 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 	int err;
+ 
+ 	flowid = work->flowid;
+-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM *
++		 brcmf_msgbuf_txflow_itemsize(msgbuf);
+ 	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
+ 				     &msgbuf->flowring_dma_handle[flowid],
+ 				     GFP_KERNEL);
+@@ -629,7 +795,7 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 
+ 	brcmf_commonring_config(msgbuf->flowrings[flowid],
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+-				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
++				brcmf_msgbuf_txflow_itemsize(msgbuf), dma_buf);
+ 
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+@@ -654,7 +820,10 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 	create->flow_ring_addr.high_addr = cpu_to_le32(address >> 32);
+ 	create->flow_ring_addr.low_addr = cpu_to_le32(address & 0xffffffff);
+ 	create->max_items = cpu_to_le16(BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+-	create->len_item = cpu_to_le16(BRCMF_H2D_TXFLOWRING_ITEMSIZE);
++	create->len_item = cpu_to_le16(brcmf_msgbuf_txflow_itemsize(msgbuf));
++	if (msgbuf->bca_flags & BRCMF_BUS_BCA_CWI)	/* BCA: item type */
++		create->if_flags = msgbuf->bca_flags & BRCMF_BUS_BCA_TXPOST32 ?
++				   2 : 1;
+ 
+ 	brcmf_dbg(MSGBUF, "Send Flow Create Req flow ID %d for peer %pM prio %d ifindex %d\n",
+ 		  flowid, work->da, create->tid, work->ifidx);
+@@ -670,7 +839,6 @@ brcmf_msgbuf_flowring_create_worker(struct brcmf_msgbuf *msgbuf,
+ 	return flowid;
+ }
+ 
+-
+ static void brcmf_msgbuf_flowring_worker(struct work_struct *work)
+ {
+ 	struct brcmf_msgbuf *msgbuf;
+@@ -684,7 +852,6 @@ static void brcmf_msgbuf_flowring_worker(struct work_struct *work)
+ 	}
+ }
+ 
+-
+ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
+ 					struct sk_buff *skb)
+ {
+@@ -717,6 +884,91 @@ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
+ 	return flowid;
+ }
+ 
++/*
++ * BCA 802.3 conversion (dhd_prot_txdata, IPC flag 0x200000): the dongle
++ * expects DA, SA, be16 length, LLC/SNAP and ethertype directly in front of
++ * the payload. Undone in brcmf_msgbuf_bca_tx_restore() before
++ * brcmf_txfinalize() looks at the Ethernet header.
++ */
++static int brcmf_msgbuf_bca_to_8023(struct sk_buff *skb)
++{
++	u16 type = get_unaligned_be16(skb->data + 2 * ETH_ALEN);
++	u16 len = skb->len - 6;
++	u8 *h;
++
++	if (skb_cow_head(skb, BRCMF_BCA_8023_HLEN))
++		return -ENOMEM;
++	h = skb_push(skb, BRCMF_BCA_8023_HLEN);
++	memmove(h, h + BRCMF_BCA_8023_HLEN, 2 * ETH_ALEN);
++	put_unaligned_be16(len, h + 12);
++	h[14] = 0xaa;
++	h[15] = 0xaa;
++	h[16] = 0x03;
++	h[17] = 0;
++	h[18] = 0;
++	h[19] = (type == ETH_P_IPX || type == ETH_P_AARP) ? 0xf8 : 0;
++	/* h[20..21] is the original ethertype, untouched */
++	return 0;
++}
++
++static void brcmf_msgbuf_bca_tx_restore(struct brcmf_msgbuf *msgbuf,
++					struct sk_buff *skb)
++{
++	if (!(msgbuf->bca_flags & BRCMF_BUS_BCA_8023))
++		return;
++	memmove(skb->data + BRCMF_BCA_8023_HLEN, skb->data, 2 * ETH_ALEN);
++	skb_pull(skb, BRCMF_BCA_8023_HLEN);
++}
++
++static int brcmf_msgbuf_bca_txpost(struct brcmf_msgbuf *msgbuf,
++				   struct brcmf_commonring *commonring,
++				   u16 flowid, struct sk_buff *skb)
++{
++	struct device *dev = msgbuf->drvr->bus_if->dev;
++	struct msgbuf_bca_cwi_txpost *wi;
++	u8 ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
++	u8 txhdr[ETH_HLEN];
++	u32 data_len = skb->len - ETH_HLEN;
++	dma_addr_t physaddr;
++	u16 hdr_off;
++	u32 pktid;
++	void *ret_ptr;
++
++	memcpy(txhdr, skb->data, ETH_HLEN);
++	if (msgbuf->bca_flags & BRCMF_BUS_BCA_8023) {
++		if (brcmf_msgbuf_bca_to_8023(skb))
++			return -ENOMEM;
++		hdr_off = ETH_HLEN + BRCMF_BCA_8023_HLEN;
++	} else {
++		hdr_off = ETH_HLEN;
++	}
++	/* map the whole frame; the work item points past the header */
++	if (brcmf_msgbuf_alloc_pktid(dev, msgbuf->tx_pktids, skb, 0,
++				     &physaddr, &pktid)) {
++		brcmf_msgbuf_bca_tx_restore(msgbuf, skb);
++		brcmf_err("No PKTID available !!\n");
++		return -ENOMEM;
++	}
++	msgbuf->tx_pktids->array[pktid].flowid = flowid;
++	msgbuf->tx_pktids->array[pktid].ifidx = ifidx;
++
++	ret_ptr = brcmf_commonring_reserve_for_write(commonring);
++	if (!ret_ptr) {
++		skb = brcmf_msgbuf_get_pktid(dev, msgbuf->tx_pktids, pktid);
++		brcmf_msgbuf_bca_tx_restore(msgbuf, skb);
++		return -ENOSPC;
++	}
++	wi = ret_ptr;
++	memset(wi, 0, brcmf_commonring_len_item(commonring));
++	wi->pktid = cpu_to_le32(pktid + 1);
++	wi->info = cpu_to_le32(BRCMF_BCA_CWI_TXPOST_INFO(ifidx, skb->priority,
++							 data_len));
++	wi->data_buf_addr_lo = cpu_to_le32(lower_32_bits(physaddr + hdr_off));
++	/* header ends 2 bytes before the item end: at 16 (32 B) or 12 (28 B) */
++	memcpy((u8 *)wi + brcmf_commonring_len_item(commonring) - 2 - ETH_HLEN,
++	       txhdr, ETH_HLEN);
++	return 0;
++}
+ 
+ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ {
+@@ -746,6 +998,20 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ 			break;
+ 		}
+ 		skb_orphan(skb);
++		if (msgbuf->bca_flags & BRCMF_BUS_BCA_CWI) {
++			if (brcmf_msgbuf_bca_txpost(msgbuf, commonring, flowid,
++						    skb)) {
++				brcmf_flowring_reinsert(flow, flowid, skb);
++				break;
++			}
++			count++;
++			atomic_inc(&commonring->outstanding_tx);
++			if (count >= BRCMF_MSGBUF_TX_FLUSH_CNT2) {
++				brcmf_commonring_write_complete(commonring);
++				count = 0;
++			}
++			continue;
++		}
+ 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
+ 					     msgbuf->tx_pktids, skb, ETH_HLEN,
+ 					     &physaddr, &pktid)) {
+@@ -791,7 +1057,6 @@ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ 	brcmf_commonring_unlock(commonring);
+ }
+ 
+-
+ static void brcmf_msgbuf_txflow_worker(struct work_struct *worker)
+ {
+ 	struct brcmf_msgbuf *msgbuf;
+@@ -804,7 +1069,6 @@ static void brcmf_msgbuf_txflow_worker(struct work_struct *worker)
+ 	}
+ }
+ 
+-
+ static int brcmf_msgbuf_schedule_txdata(struct brcmf_msgbuf *msgbuf, u32 flowid,
+ 					bool force)
+ {
+@@ -819,7 +1083,6 @@ static int brcmf_msgbuf_schedule_txdata(struct brcmf_msgbuf *msgbuf, u32 flowid,
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
+ 				      struct sk_buff *skb)
+ {
+@@ -847,7 +1110,6 @@ static int brcmf_msgbuf_tx_queue_data(struct brcmf_pub *drvr, int ifidx,
+ 	return 0;
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_configure_addr_mode(struct brcmf_pub *drvr, int ifidx,
+ 				 enum proto_addr_mode addr_mode)
+@@ -857,7 +1119,6 @@ brcmf_msgbuf_configure_addr_mode(struct brcmf_pub *drvr, int ifidx,
+ 	brcmf_flowring_configure_addr_mode(msgbuf->flow, ifidx, addr_mode);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_delete_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
+ {
+@@ -866,7 +1127,6 @@ brcmf_msgbuf_delete_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
+ 	brcmf_flowring_delete_peer(msgbuf->flow, ifidx, peer);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_add_tdls_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
+ {
+@@ -875,7 +1135,6 @@ brcmf_msgbuf_add_tdls_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
+ 	brcmf_flowring_add_tdls_peer(msgbuf->flow, ifidx, peer);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+@@ -895,7 +1154,6 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ 	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+@@ -928,7 +1186,6 @@ brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
+ 			 skb, true);
+ }
+ 
+-
+ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+ {
+ 	struct brcmf_pub *drvr = msgbuf->drvr;
+@@ -954,7 +1211,7 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+ 
+ 	for (i = 0; i < alloced; i++) {
+ 		rx_bufpost = (struct msgbuf_rx_bufpost *)ret_ptr;
+-		memset(rx_bufpost, 0, sizeof(*rx_bufpost));
++		memset(rx_bufpost, 0, brcmf_commonring_len_item(commonring));
+ 
+ 		skb = brcmu_pkt_buf_get_skb(BRCMF_MSGBUF_MAX_PKT_SIZE);
+ 
+@@ -963,7 +1220,6 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+ 			brcmf_commonring_write_cancel(commonring, alloced - i);
+ 			break;
+ 		}
+-
+ 		pktlen = skb->len;
+ 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
+ 					     msgbuf->rx_pktids, skb, 0,
+@@ -974,6 +1230,15 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+ 			break;
+ 		}
+ 
++		if (msgbuf->bca_flags & BRCMF_BUS_BCA_CWI) {
++			struct msgbuf_bca_cwi_rxpost *wi = ret_ptr;
++
++			wi->pktid = cpu_to_le32(pktid);
++			wi->data_buf_addr_lo =
++				cpu_to_le32(lower_32_bits(physaddr));
++			ret_ptr += brcmf_commonring_len_item(commonring);
++			continue;
++		}
+ 		if (msgbuf->rx_metadata_offset) {
+ 			address = (u64)physaddr;
+ 			rx_bufpost->metadata_buf_len =
+@@ -1006,7 +1271,6 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+ 	return i;
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
+ {
+@@ -1024,7 +1288,6 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
+ 	}
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_update_rxbufpost_count(struct brcmf_msgbuf *msgbuf, u16 rxcnt)
+ {
+@@ -1034,7 +1297,6 @@ brcmf_msgbuf_update_rxbufpost_count(struct brcmf_msgbuf *msgbuf, u16 rxcnt)
+ 		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+ }
+ 
+-
+ static u32
+ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
+ 			     u32 count)
+@@ -1108,7 +1370,6 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
+ 	return i;
+ }
+ 
+-
+ static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf)
+ {
+ 	u32 count;
+@@ -1118,7 +1379,6 @@ static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf)
+ 	msgbuf->cur_ioctlrespbuf += count;
+ }
+ 
+-
+ static void brcmf_msgbuf_rxbuf_event_post(struct brcmf_msgbuf *msgbuf)
+ {
+ 	u32 count;
+@@ -1128,7 +1388,6 @@ static void brcmf_msgbuf_rxbuf_event_post(struct brcmf_msgbuf *msgbuf)
+ 	msgbuf->cur_eventbuf += count;
+ }
+ 
+-
+ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+ 	struct brcmf_pub *drvr = msgbuf->drvr;
+@@ -1171,7 +1430,6 @@ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
+ 	brcmu_pkt_buf_free_skb(skb);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+@@ -1230,6 +1488,94 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ 	brcmf_netif_rx(ifp, skb);
+ }
+ 
++static void brcmf_msgbuf_bca_txcpl(struct brcmf_msgbuf *msgbuf, void *buf)
++{
++	struct msgbuf_bca_cwi_txcpl *wi = buf;
++	u32 id = le32_to_cpu(wi->pktid);
++	struct brcmf_msgbuf_pktid *p;
++	struct sk_buff *skb;
++	u16 flowid;
++	u8 ifidx;
++
++	if (id == BRCMF_BCA_CWI_TXCPL_SKIP || !id ||
++	    id > msgbuf->tx_pktids->array_size) {
++		if (id != BRCMF_BCA_CWI_TXCPL_SKIP)
++			brcmf_err("BCA TxCpl: bad pktid 0x%08x\n", id);
++		return;
++	}
++	p = &msgbuf->tx_pktids->array[id - 1];
++	flowid = p->flowid;
++	ifidx = p->ifidx;
++	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
++				     msgbuf->tx_pktids, id - 1);
++	if (!skb)
++		return;
++	brcmf_msgbuf_bca_tx_restore(msgbuf, skb);
++	if (flowid < msgbuf->max_flowrings) {
++		set_bit(flowid, msgbuf->txstatus_done_map);
++		atomic_dec(&msgbuf->flowrings[flowid]->outstanding_tx);
++	}
++	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, ifidx), skb, true);
++}
++
++static void brcmf_msgbuf_bca_rxcpl(struct brcmf_msgbuf *msgbuf, void *buf)
++{
++	struct msgbuf_bca_cwi_rxcpl *wi = buf;
++	struct brcmf_pub *drvr = msgbuf->drvr;
++	struct sk_buff *skb;
++	struct brcmf_if *ifp;
++	u8 ifidx = BRCMF_BCA_CWI_RXCPL_IFIDX(wi->ifidx_flags);
++	bool diag = READ_ONCE(bca_monitor_diag);
++
++	if (diag)
++		atomic_inc(&bca_rxcpl_flags[wi->ifidx_flags >> 5]);
++	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
++	skb = brcmf_msgbuf_get_pktid(drvr->bus_if->dev, msgbuf->rx_pktids,
++				     le32_to_cpu(wi->pktid));
++	if (!skb)
++		return;
++	if (wi->data_offset)
++		skb_pull(skb, wi->data_offset);
++	else if (msgbuf->rx_dataoffset)
++		skb_pull(skb, msgbuf->rx_dataoffset);
++	skb_trim(skb, le16_to_cpu(wi->data_len));
++	if (!wi->data_len) {
++		brcmu_pkt_buf_free_skb(skb);
++		return;
++	}
++
++	if (wi->ifidx_flags & BRCMF_BCA_CWI_RXCPL_D11) {
++		if (diag) {
++			if (atomic_inc_return(&bca_d11_payloads) <= 4)
++				brcmf_info("BCA monitor RX flags=%#x offset=%u len=%u prefix=%*ph\n",
++					   wi->ifidx_flags, wi->data_offset,
++					   skb->len,
++					   min_t(unsigned int, skb_headlen(skb), 12),
++					   skb->data);
++			brcmf_bca_diag_beacon(skb);
++		}
++		if (brcmf_bca_monitor_capture_enabled(drvr)) {
++			brcmf_bca_monitor_rx(drvr, skb);
++			return;
++		}
++		ifp = drvr->mon_if;
++		if (!ifp) {
++			brcmu_pkt_buf_free_skb(skb);
++			return;
++		}
++		brcmf_netif_mon_rx(ifp, skb);
++		return;
++	}
++	ifp = brcmf_get_ifp(drvr, ifidx);
++	if (!ifp || !ifp->ndev) {
++		bphy_err(drvr, "Received pkt for invalid ifidx %d\n", ifidx);
++		brcmu_pkt_buf_free_skb(skb);
++		return;
++	}
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
++	brcmf_netif_rx(ifp, skb);
++}
++
+ static void brcmf_msgbuf_process_gen_status(struct brcmf_msgbuf *msgbuf,
+ 					    void *buf)
+ {
+@@ -1289,7 +1635,6 @@ brcmf_msgbuf_process_flow_ring_create_response(struct brcmf_msgbuf *msgbuf,
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+ }
+ 
+-
+ static void
+ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
+ 					       void *buf)
+@@ -1319,7 +1664,6 @@ brcmf_msgbuf_process_flow_ring_delete_response(struct brcmf_msgbuf *msgbuf,
+ 	brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ }
+ 
+-
+ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+ 	struct brcmf_pub *drvr = msgbuf->drvr;
+@@ -1368,10 +1712,10 @@ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ 	}
+ }
+ 
+-
+ static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+ 				    struct brcmf_commonring *commonring)
+ {
++	void (*handler)(struct brcmf_msgbuf *msgbuf, void *buf);
+ 	void *buf;
+ 	u16 count;
+ 	u16 processed;
+@@ -1381,10 +1725,23 @@ static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+ 	if (buf == NULL)
+ 		return;
+ 
++	/* BCA CWI completion rings carry no msgtype: dispatch by ring */
++	handler = brcmf_msgbuf_process_msgtype;
++	if (msgbuf->bca_flags & BRCMF_BUS_BCA_CWI) {
++		if (commonring ==
++		    msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE])
++			handler = brcmf_msgbuf_bca_txcpl;
++		else if (commonring ==
++			 msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE])
++			handler = brcmf_msgbuf_bca_rxcpl;
++	}
++
+ 	processed = 0;
+ 	while (count) {
+-		brcmf_msgbuf_process_msgtype(msgbuf,
+-					     buf + msgbuf->rx_dataoffset);
++		if (handler == brcmf_msgbuf_process_msgtype)
++			handler(msgbuf, buf + msgbuf->rx_dataoffset);
++		else
++			handler(msgbuf, buf);
+ 		buf += brcmf_commonring_len_item(commonring);
+ 		processed++;
+ 		if (processed == BRCMF_MSGBUF_UPDATE_RX_PTR_THRS) {
+@@ -1400,6 +1757,38 @@ static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+ 		goto again;
+ }
+ 
++/*
++ * BCA HWA: WLC_E_HWA_EVENT (181). At "wl up" the dongle resets its HWA RX
++ * (rxfill) and sends reason 1 (first up) or 2 (re-up); dhd then reposts RX
++ * buffers, rings the RxPost HWA bell and sets hwa_rx_en 1, which starts
++ * rxfill (dhd_prot_process_hwa_event, dhd_hwa_event_handler; firmware
++ * hwa up handler and IOV hwa_rx_en). Until then no RxPost is consumed.
++ */
++int brcmf_msgbuf_bca_hwa_event(struct brcmf_if *ifp,
++			       const struct brcmf_event_msg *e, void *data)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *rp =
++		msgbuf->commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++	u32 reason = e->reason;
++	s32 err;
++
++	brcmf_dbg(MSGBUF, "HWA event reason %u status %u\n", e->reason,
++		  e->status);
++	if (reason != 1 && reason != 2)
++		return 0;
++
++	brcmf_msgbuf_rxbuf_data_fill(msgbuf);
++	brcmf_commonring_lock(rp);
++	if (rp->cr_ring_bell)
++		rp->cr_ring_bell(rp->cr_ctx);
++	brcmf_commonring_unlock(rp);
++	err = brcmf_fil_iovar_int_set(ifp, "hwa_rx_en", 1);
++	brcmf_dbg(MSGBUF, "HWA RX restart: RxPost w %u, hwa_rx_en err %d\n",
++		  rp->w_ptr, err);
++	return 0;
++}
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+@@ -1432,7 +1821,6 @@ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ 	return 0;
+ }
+ 
+-
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid)
+ {
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+@@ -1630,6 +2018,7 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ 
+ 	msgbuf->rx_dataoffset = if_msgbuf->rx_dataoffset;
+ 	msgbuf->max_rxbufpost = if_msgbuf->max_rxbufpost;
++	msgbuf->bca_flags = if_msgbuf->bca_flags;
+ 
+ 	msgbuf->max_ioctlrespbuf = BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST;
+ 	msgbuf->max_eventbuf = BRCMF_MSGBUF_MAX_EVENTBUF_POST;
+@@ -1648,7 +2037,6 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ 	if (!msgbuf->flow)
+ 		goto fail;
+ 
+-
+ 	brcmf_dbg(MSGBUF, "Feeding buffers, rx data %d, rx event %d, rx ioctl resp %d\n",
+ 		  msgbuf->max_rxbufpost, msgbuf->max_eventbuf,
+ 		  msgbuf->max_ioctlrespbuf);
+@@ -1688,7 +2076,6 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ 	return -ENOMEM;
+ }
+ 
+-
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_msgbuf *msgbuf;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+index 6a849f4a9..507a5beec 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -5,6 +5,8 @@
+ #ifndef BRCMFMAC_MSGBUF_H
+ #define BRCMFMAC_MSGBUF_H
+ 
++struct brcmf_pub;
++
+ #ifdef CONFIG_BRCMFMAC_PROTO_MSGBUF
+ 
+ #define BRCMF_H2D_MSGRING_CONTROL_SUBMIT_MAX_ITEM	64
+@@ -29,10 +31,20 @@ struct msgbuf_buf_addr {
+ };
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
++bool brcmf_bca_monitor_capture_enabled(struct brcmf_pub *drvr);
++struct brcmf_if;
++struct brcmf_event_msg;
++int brcmf_msgbuf_bca_hwa_event(struct brcmf_if *ifp,
++			       const struct brcmf_event_msg *e, void *data);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+ #else
++static inline bool brcmf_bca_monitor_capture_enabled(struct brcmf_pub *drvr)
++{
++	return false;
++}
++
+ static inline int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ {
+ 	return 0;
+-- 
+2.43.0
+

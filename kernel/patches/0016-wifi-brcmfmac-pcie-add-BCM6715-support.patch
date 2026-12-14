@@ -1,0 +1,1308 @@
+From ffe0b8ef2bc8e4b655d8ffb192129e244ee7b0ae Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:52 +0000
+Subject: [PATCH 16/16] wifi: brcmfmac: pcie: add BCM6715 support
+
+The BCM6715 BCA firmware uses an extended PCIe IPC (revision 0x80 | 5):
+the shared area grows to 128 bytes with device and host capability
+words, and the ring information gets fields for the ring counts, work
+item formats and RX buffer length. Support it:
+
+ - Exchange host capabilities before hostready, select the compact work
+   item formats and acknowledge the HWA (hardware assisted) rings, whose
+   indices go through doorbell channel 2.
+ - Provide the host memory extension (HME), which replaces the legacy
+   scratch buffer and holds the host-resident code section of "hybrid"
+   firmware images.
+ - Wait 300 ms after the watchdog reset, as the vendor driver does.
+ - Limit posted RX buffers to 512, since ioctl and event buffers share
+   the packet IDs.
+ - Dump the dongle console after a failed firmware start.
+
+Firmware: brcmfmac6715-pcie.bin. Enable the BCM6715 PCIe device IDs.
+---
+ .../broadcom/brcm80211/brcmfmac/pcie.c        | 620 +++++++++++++++---
+ 1 file changed, 536 insertions(+), 84 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index e0ff122e1..bd5c66be6 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -43,7 +43,6 @@
+ #include "core.h"
+ #include "common.h"
+ 
+-
+ enum brcmf_pcie_state {
+ 	BRCMFMAC_PCIE_STATE_DOWN,
+ 	BRCMFMAC_PCIE_STATE_UP
+@@ -65,6 +64,7 @@ BRCMF_FW_DEF(4365B, "brcmfmac4365b-pcie");
+ BRCMF_FW_DEF(4365C, "brcmfmac4365c-pcie");
+ BRCMF_FW_DEF(4366B, "brcmfmac4366b-pcie");
+ BRCMF_FW_DEF(4366C, "brcmfmac4366c-pcie");
++BRCMF_FW_DEF(6715, "brcmfmac6715-pcie");
+ BRCMF_FW_DEF(4371, "brcmfmac4371-pcie");
+ BRCMF_FW_CLM_DEF(43752, "brcmfmac43752-pcie");
+ BRCMF_FW_CLM_DEF(4377B3, "brcmfmac4377b3-pcie");
+@@ -112,6 +112,8 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ 	BRCMF_FW_ENTRY(BRCM_CC_4378_CHIP_ID, 0x0000000F, 4378B1), /* revision ID 3 */
+ 	BRCMF_FW_ENTRY(BRCM_CC_4378_CHIP_ID, 0xFFFFFFE0, 4378B3), /* revision ID 5 */
+ 	BRCMF_FW_ENTRY(BRCM_CC_4387_CHIP_ID, 0xFFFFFFFF, 4387C2), /* revision ID 7 */
++	BRCMF_FW_ENTRY(BRCM_CC_6715_CHIP_ID, 0xFFFFFFFF, 6715),
++	BRCMF_FW_ENTRY(BRCM_CC_43794_CHIP_ID, 0xFFFFFFFF, 6715),
+ };
+ 
+ #define BRCMF_PCIE_FW_UP_TIMEOUT		5000 /* msec */
+@@ -221,6 +223,48 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_PCIE_SHARED_DMA_2B_IDX		0x100000
+ #define BRCMF_PCIE_SHARED_HOSTRDY_DB1		0x10000000
+ 
++/*
++ * BCA PCIe IPC (Broadcom dhd 17.10 for BCA router dongles, e.g. BCM6715):
++ * the legacy pcie_shared_t is extended to 128 bytes (pcie_ipc_t); the low
++ * byte of flags is 0x80 | 5. Offsets from dhd.ko dhd_bus_cmn_writeshared /
++ * dhdpcie_bus_read_pcie_ipc / dhd_bus_init.
++ */
++#define BRCMF_BCA_IPC_REV_BIT			0x80
++#define BRCMF_BCA_IPC_REV			0x85
++#define BRCMF_BCA_IPC_HME_USERS_OFFSET		64	/* u16 */
++#define BRCMF_BCA_IPC_HME_SIZE_OFFSET		66	/* u16, descriptor bytes */
++#define BRCMF_BCA_IPC_HME_ADDR_OFFSET		68	/* daddr32 of descriptor */
++#define BRCMF_BCA_IPC_DCAP1_OFFSET		80
++#define BRCMF_BCA_IPC_DCAP2_OFFSET		84
++#define BRCMF_BCA_IPC_HCAP1_OFFSET		88
++#define BRCMF_BCA_IPC_HCAP2_OFFSET		92
++#define BRCMF_BCA_IPC_HOST_PHYSADDR_HI_OFFSET	96
++/* pcie_ipc_rings_t (128 B) */
++#define BRCMF_BCA_RINGS_MAX_H2D_OFFSET		52	/* u16, incl. 2 common */
++#define BRCMF_BCA_RINGS_MAX_D2H_OFFSET		54	/* u16 */
++#define BRCMF_BCA_RINGS_MAX_FLOWRINGS_OFFSET	56	/* u16 */
++#define BRCMF_BCA_RINGS_MAX_IFS_OFFSET		58	/* u16 */
++#define BRCMF_BCA_RINGS_WI_FORMATS_OFFSET	60	/* u8 TxP RxP TxC RxC */
++#define BRCMF_BCA_RINGS_RXPOST_BUFLEN_OFFSET	64	/* u16, host writes */
++#define BRCMF_BCA_CAP_HME			0x80000
++#define BRCMF_BCA_HCAP1_BASE			0x200	/* always set by dhd */
++#define BRCMF_BCA_HCAP1_MIRROR			0x20000	/* echoed when in dcap1 */
++#define BRCMF_BCA_HME_USER_HYBRID		6
++#define BRCMF_BCA_RXPOST_BUFLEN			2048	/* BRCMF_MSGBUF_MAX_PKT_SIZE */
++#define BRCMF_BCA_WI_FORMATS_CWI		0x01010101
++#define BRCMF_BCA_FLAG_8023			0x200000	/* ipc flags */
++#define BRCMF_BCA_FLAG_TXPOST32			0x800000	/* ipc flags */
++#define BRCMF_BCA_CAP_HWA_RXPOST		0x1000000
++#define BRCMF_BCA_CAP_HWA_TXCPL			0x2000000
++#define BRCMF_BCA_CAP_HWA_RXCPL			0x4000000
++#define BRCMF_BCA_CAP_HWA_MASK			0x0F400000	/* dhd acks these */
++#define BRCMF_BCA_CAP_FLOWRING_TID		0x800000
++#define BRCMF_BCA_MAX_RXBUFPOST			512	/* of NR_RX_PKTIDS 1024 */
++#define BRCMF_PCIE_PCIE2REG_H2D_DB1_CH2		0x164	/* HWA doorbell */
++#define BRCMF_BCA_HWA_BELL_RXPOST		0x50
++#define BRCMF_BCA_HWA_BELL_TXCPL		0x60
++#define BRCMF_BCA_HWA_BELL_RXCPL		0x70	/* | (ringid - 3) << 8 */
++
+ #define BRCMF_PCIE_FLAGS_HTOD_SPLIT		0x4000
+ #define BRCMF_PCIE_FLAGS_DTOH_SPLIT		0x8000
+ 
+@@ -286,7 +330,6 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ #define BRCMF_RAMSIZE_MAGIC			0x534d4152	/* SMAR */
+ #define BRCMF_RAMSIZE_OFFSET			0x6c
+ 
+-
+ struct brcmf_pcie_console {
+ 	u32 base_addr;
+ 	u32 buf_addr;
+@@ -326,7 +369,27 @@ struct brcmf_otp_params {
+ 	bool valid;
+ };
+ 
++static void brcmf_pcie_toio32(void __iomem *dst, const void *src, size_t len);
++static void brcmf_pcie_fromio32(void *dst, const void __iomem *src, size_t len);
++
+ struct brcmf_pciedev_info {
++	/* BCA "hybrid" firmware: host-resident code section (dhd hybridfw) */
++	void *hfw_va;
++	dma_addr_t hfw_pa;
++	u32 hfw_len;
++	/* BCA PCIe IPC (pcie_ipc_t, revision 0x80 | 5) */
++	bool bca_ipc;
++	bool bca_cwi;
++	u32 bca_dcap1, bca_dcap2;
++	u16 bca_hme_users;
++	struct {
++		void *va;
++		dma_addr_t pa;
++		u32 len;
++	} bca_hme[16];
++	__le32 *bca_hme_tbl;
++	dma_addr_t bca_hme_tbl_pa;
++	u32 bca_hme_tbl_len;
+ 	enum brcmf_pcie_state state;
+ 	bool in_irq;
+ 	struct pci_dev *pdev;
+@@ -372,6 +435,7 @@ struct brcmf_pcie_ringbuf {
+ 	u32 r_idx_addr;
+ 	struct brcmf_pciedev_info *devinfo;
+ 	u8 id;
++	u16 hwa_bell;	/* BCA HWA ring: doorbell code via DB1 channel 2 */
+ };
+ 
+ /**
+@@ -421,6 +485,16 @@ static const u32 brcmf_ring_itemsize_pre_v7[BRCMF_NROF_COMMON_MSGRINGS] = {
+ 	BRCMF_D2H_MSGRING_RX_COMPLETE_ITEMSIZE_PRE_V7
+ };
+ 
++/* BCA CWI (format 1, item type 1): ctrl rings stay legacy */
++static const u32 brcmf_ring_itemsize_bca_cwi[BRCMF_NROF_COMMON_MSGRINGS] = {
++	BRCMF_H2D_MSGRING_CONTROL_SUBMIT_ITEMSIZE, 8,
++	BRCMF_D2H_MSGRING_CONTROL_COMPLETE_ITEMSIZE, 8, 8
++};
++
++static const u8 brcmf_ring_itemtype_bca_cwi[BRCMF_NROF_COMMON_MSGRINGS] = {
++	0, 1, 0, 1, 1
++};
++
+ static const u32 brcmf_ring_itemsize[BRCMF_NROF_COMMON_MSGRINGS] = {
+ 	BRCMF_H2D_MSGRING_CONTROL_SUBMIT_ITEMSIZE,
+ 	BRCMF_H2D_MSGRING_RXPOST_SUBMIT_ITEMSIZE,
+@@ -483,7 +557,6 @@ brcmf_pcie_read_reg32(struct brcmf_pciedev_info *devinfo, u32 reg_offset)
+ 	return (ioread32(address));
+ }
+ 
+-
+ static void
+ brcmf_pcie_write_reg32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
+ 		       u32 value)
+@@ -493,7 +566,6 @@ brcmf_pcie_write_reg32(struct brcmf_pciedev_info *devinfo, u32 reg_offset,
+ 	iowrite32(value, address);
+ }
+ 
+-
+ static u8
+ brcmf_pcie_read_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -502,7 +574,6 @@ brcmf_pcie_read_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ 	return (ioread8(address));
+ }
+ 
+-
+ static u16
+ brcmf_pcie_read_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -511,7 +582,6 @@ brcmf_pcie_read_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ 	return (ioread16(address));
+ }
+ 
+-
+ static void
+ brcmf_pcie_write_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 		       u16 value)
+@@ -521,7 +591,6 @@ brcmf_pcie_write_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 	iowrite16(value, address);
+ }
+ 
+-
+ static u16
+ brcmf_pcie_read_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -530,7 +599,6 @@ brcmf_pcie_read_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ 	return (*(address));
+ }
+ 
+-
+ static void
+ brcmf_pcie_write_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 		     u16 value)
+@@ -540,7 +608,6 @@ brcmf_pcie_write_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 	*(address) = value;
+ }
+ 
+-
+ static u32
+ brcmf_pcie_read_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -549,7 +616,6 @@ brcmf_pcie_read_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ 	return (ioread32(address));
+ }
+ 
+-
+ static void
+ brcmf_pcie_write_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 		       u32 value)
+@@ -559,7 +625,6 @@ brcmf_pcie_write_tcm32(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 	iowrite32(value, address);
+ }
+ 
+-
+ static u32
+ brcmf_pcie_read_ram32(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -568,7 +633,6 @@ brcmf_pcie_read_ram32(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ 	return (ioread32(addr));
+ }
+ 
+-
+ static void
+ brcmf_pcie_write_ram32(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 		       u32 value)
+@@ -578,7 +642,6 @@ brcmf_pcie_write_ram32(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 	iowrite32(value, addr);
+ }
+ 
+-
+ static void
+ brcmf_pcie_copy_dev_tomem(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 			  void *dstaddr, u32 len)
+@@ -619,13 +682,11 @@ brcmf_pcie_copy_dev_tomem(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
+ 	}
+ }
+ 
+-
+ #define READCC32(devinfo, reg) brcmf_pcie_read_reg32(devinfo, \
+ 		CHIPCREGOFFS(reg))
+ #define WRITECC32(devinfo, reg, value) brcmf_pcie_write_reg32(devinfo, \
+ 		CHIPCREGOFFS(reg), value)
+ 
+-
+ static void
+ brcmf_pcie_select_core(struct brcmf_pciedev_info *devinfo, u16 coreid)
+ {
+@@ -652,6 +713,23 @@ brcmf_pcie_select_core(struct brcmf_pciedev_info *devinfo, u16 coreid)
+ 	}
+ }
+ 
++/*
++ * BCM6715 (BCA, PCIe2 core rev >= 64) keeps the legacy PCIe2 register layout:
++ * Broadcom's own dhd 17.10 for this chip uses MAILBOXINT 0x48, MAILBOXMASK 0x4C,
++ * H2D mailboxes 0x140/0x144 and CONFIGADDR/DATA 0x120/0x124 only. The rev-64
++ * register block (0xC30...) brcmfmac uses for 4377/4378/4387 aborts on 6715.
++ */
++static bool brcmf_pcie_is_6715(struct brcmf_chip *ci)
++{
++	return ci->chip == BRCM_CC_6715_CHIP_ID ||
++	       ci->chip == BRCM_CC_43794_CHIP_ID;
++}
++
++static bool brcmf_pcie_use_64_regs(struct brcmf_chip *ci,
++				   struct brcmf_core *pcie2)
++{
++	return pcie2->rev >= 64 && !brcmf_pcie_is_6715(ci);
++}
+ 
+ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+ {
+@@ -687,7 +765,8 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+ 	/* Watchdog reset */
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_CHIPCOMMON);
+ 	WRITECC32(devinfo, watchdog, 4);
+-	msleep(100);
++	/* dhd waits 300 ms after the chipcommon watchdog on BCA dongles */
++	msleep(brcmf_pcie_is_6715(devinfo->ci) ? 300 : 100);
+ 
+ 	/* Restore ASPM */
+ 	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+@@ -711,7 +790,6 @@ static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+ 	}
+ }
+ 
+-
+ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
+ {
+ 	u32 config;
+@@ -725,7 +803,6 @@ static void brcmf_pcie_attach(struct brcmf_pciedev_info *devinfo)
+ 	device_wakeup_enable(&devinfo->pdev->dev);
+ }
+ 
+-
+ static int brcmf_pcie_enter_download_state(struct brcmf_pciedev_info *devinfo)
+ {
+ 	if (devinfo->ci->chip == BRCM_CC_43602_CHIP_ID) {
+@@ -742,7 +819,6 @@ static int brcmf_pcie_enter_download_state(struct brcmf_pciedev_info *devinfo)
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_exit_download_state(struct brcmf_pciedev_info *devinfo,
+ 					  u32 resetintr)
+ {
+@@ -758,7 +834,6 @@ static int brcmf_pcie_exit_download_state(struct brcmf_pciedev_info *devinfo,
+ 	return 0;
+ }
+ 
+-
+ static int
+ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ {
+@@ -796,7 +871,6 @@ brcmf_pcie_send_mb_data(struct brcmf_pciedev_info *devinfo, u32 htod_mb_data)
+ 	return 0;
+ }
+ 
+-
+ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_pcie_shared_info *shared;
+@@ -831,7 +905,6 @@ static void brcmf_pcie_handle_mb_data(struct brcmf_pciedev_info *devinfo)
+ 	}
+ }
+ 
+-
+ static void brcmf_pcie_bus_console_init(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_pcie_shared_info *shared;
+@@ -904,13 +977,11 @@ static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *devinfo,
+ 	}
+ }
+ 
+-
+ static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *devinfo)
+ {
+ 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxmask, 0);
+ }
+ 
+-
+ static void brcmf_pcie_intr_enable(struct brcmf_pciedev_info *devinfo)
+ {
+ 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxmask,
+@@ -937,7 +1008,6 @@ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+ 	return IRQ_NONE;
+ }
+ 
+-
+ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)arg;
+@@ -964,7 +1034,6 @@ static irqreturn_t brcmf_pcie_isr_thread(int irq, void *arg)
+ 	return IRQ_HANDLED;
+ }
+ 
+-
+ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct pci_dev *pdev = devinfo->pdev;
+@@ -986,7 +1055,6 @@ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ 	return 0;
+ }
+ 
+-
+ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct pci_dev *pdev = devinfo->pdev;
+@@ -1016,7 +1084,6 @@ static void brcmf_pcie_release_irq(struct brcmf_pciedev_info *devinfo)
+ 	devinfo->irq_allocated = false;
+ }
+ 
+-
+ static int brcmf_pcie_ring_mb_write_rptr(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1029,12 +1096,18 @@ static int brcmf_pcie_ring_mb_write_rptr(void *ctx)
+ 	brcmf_dbg(PCIE, "W r_ptr %d (%d), ring %d\n", commonring->r_ptr,
+ 		  commonring->w_ptr, ring->id);
+ 
++	if (ring->hwa_bell) {
++		/* HWA completion ring: read index goes through the doorbell */
++		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_CH2,
++				       (u32)commonring->r_ptr << 16 |
++				       ring->hwa_bell);
++		return 0;
++	}
+ 	devinfo->write_ptr(devinfo, ring->r_idx_addr, commonring->r_ptr);
+ 
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_ring_mb_write_wptr(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1047,12 +1120,13 @@ static int brcmf_pcie_ring_mb_write_wptr(void *ctx)
+ 	brcmf_dbg(PCIE, "W w_ptr %d (%d), ring %d\n", commonring->w_ptr,
+ 		  commonring->r_ptr, ring->id);
+ 
++	if (ring->hwa_bell)
++		return 0;	/* HWA RxPost: write index goes with the bell */
+ 	devinfo->write_ptr(devinfo, ring->w_idx_addr, commonring->w_ptr);
+ 
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1062,13 +1136,18 @@ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
+ 		return -EIO;
+ 
+ 	brcmf_dbg(PCIE, "RING !\n");
++	if (ring->hwa_bell) {
++		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_CH2,
++				       (u32)ring->commonring.w_ptr << 16 |
++				       ring->hwa_bell);
++		return 0;
++	}
+ 	/* Any arbitrary value will do, lets use 1 */
+ 	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
+ 
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_ring_mb_update_rptr(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1086,7 +1165,6 @@ static int brcmf_pcie_ring_mb_update_rptr(void *ctx)
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_ring_mb_update_wptr(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1104,7 +1182,6 @@ static int brcmf_pcie_ring_mb_update_wptr(void *ctx)
+ 	return 0;
+ }
+ 
+-
+ static void *
+ brcmf_pcie_init_dmabuffer_for_device(struct brcmf_pciedev_info *devinfo,
+ 				     u32 size, u32 tcm_dma_phys_addr,
+@@ -1126,7 +1203,6 @@ brcmf_pcie_init_dmabuffer_for_device(struct brcmf_pciedev_info *devinfo,
+ 	return (ring);
+ }
+ 
+-
+ static struct brcmf_pcie_ringbuf *
+ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+ 			      u32 tcm_ring_phys_addr)
+@@ -1138,7 +1214,9 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+ 	u32 addr;
+ 	const u32 *ring_itemsize_array;
+ 
+-	if (devinfo->shared.version < BRCMF_PCIE_SHARED_VERSION_7)
++	if (devinfo->bca_cwi)
++		ring_itemsize_array = brcmf_ring_itemsize_bca_cwi;
++	else if (devinfo->shared.version < BRCMF_PCIE_SHARED_VERSION_7)
+ 		ring_itemsize_array = brcmf_ring_itemsize_pre_v7;
+ 	else
+ 		ring_itemsize_array = brcmf_ring_itemsize;
+@@ -1154,6 +1232,18 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+ 	brcmf_pcie_write_tcm16(devinfo, addr, brcmf_ring_max_item[ring_id]);
+ 	addr = tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET;
+ 	brcmf_pcie_write_tcm16(devinfo, addr, ring_itemsize_array[ring_id]);
++	if (devinfo->bca_ipc) {
++		/*
++		 * dhd ring_init writes only byte 0 (ring id) and byte 3
++		 * (item type); bytes 1..2 belong to the dongle. Keep them.
++		 */
++		u32 w = brcmf_pcie_read_tcm32(devinfo, tcm_ring_phys_addr);
++		u32 n = (w & 0x00ffff00) | (ring_id & 0xff) |
++			(devinfo->bca_cwi ?
++			 brcmf_ring_itemtype_bca_cwi[ring_id] : 0) << 24;
++
++		brcmf_pcie_write_tcm32(devinfo, tcm_ring_phys_addr, n);
++	}
+ 
+ 	ring = kzalloc_obj(*ring);
+ 	if (!ring) {
+@@ -1175,7 +1265,6 @@ brcmf_pcie_alloc_dma_and_ring(struct brcmf_pciedev_info *devinfo, u32 ring_id,
+ 	return (ring);
+ }
+ 
+-
+ static void brcmf_pcie_release_ringbuffer(struct device *dev,
+ 					  struct brcmf_pcie_ringbuf *ring)
+ {
+@@ -1193,7 +1282,6 @@ static void brcmf_pcie_release_ringbuffer(struct device *dev,
+ 	kfree(ring);
+ }
+ 
+-
+ static void brcmf_pcie_release_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+ 	u32 i;
+@@ -1214,7 +1302,6 @@ static void brcmf_pcie_release_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 	}
+ }
+ 
+-
+ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
+@@ -1234,9 +1321,43 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
+ 
+-	memcpy_fromio(&ringinfo, devinfo->tcm + devinfo->shared.ring_info_addr,
+-		      sizeof(ringinfo));
+-	if (devinfo->shared.version >= 6) {
++	brcmf_pcie_fromio32(&ringinfo,
++			    devinfo->tcm + devinfo->shared.ring_info_addr,
++			    sizeof(ringinfo));
++	if (devinfo->bca_ipc) {
++		u32 ri = devinfo->shared.ring_info_addr;
++		u32 wif = brcmf_pcie_read_tcm32(devinfo, ri +
++					BRCMF_BCA_RINGS_WI_FORMATS_OFFSET);
++
++		max_submissionrings = brcmf_pcie_read_tcm16(devinfo, ri +
++					BRCMF_BCA_RINGS_MAX_H2D_OFFSET);
++		max_completionrings = brcmf_pcie_read_tcm16(devinfo, ri +
++					BRCMF_BCA_RINGS_MAX_D2H_OFFSET);
++		max_flowrings = brcmf_pcie_read_tcm16(devinfo, ri +
++					BRCMF_BCA_RINGS_MAX_FLOWRINGS_OFFSET);
++		brcmf_dbg(PCIE, "BCA rings h2d %u d2h %u flowrings %u ifs %u WI formats TxP %u RxP %u TxC %u RxC %u\n",
++			  max_submissionrings, max_completionrings,
++			  max_flowrings,
++			  brcmf_pcie_read_tcm16(devinfo, ri +
++				       BRCMF_BCA_RINGS_MAX_IFS_OFFSET),
++			  wif & 0xff, (wif >> 8) & 0xff, (wif >> 16) & 0xff,
++			  wif >> 24);
++		if (wif == BRCMF_BCA_WI_FORMATS_CWI) {
++			devinfo->bca_cwi = true;
++		} else if (wif) {
++			brcmf_err(bus, "BCA IPC: work item formats 0x%08x not supported\n",
++				  wif);
++			return -EOPNOTSUPP;
++		}
++		if (max_flowrings > max_submissionrings -
++				    BRCMF_NROF_H2D_COMMON_MSGRINGS)
++			max_flowrings = max_submissionrings -
++					BRCMF_NROF_H2D_COMMON_MSGRINGS;
++		if (max_flowrings > 511)	/* BRCMF_FLOWRING_HASHSIZE - 1 */
++			max_flowrings = 511;
++		if (max_completionrings < BRCMF_NROF_D2H_COMMON_MSGRINGS)
++			max_completionrings = BRCMF_NROF_D2H_COMMON_MSGRINGS;
++	} else if (devinfo->shared.version >= 6) {
+ 		max_submissionrings = le16_to_cpu(ringinfo.max_submissionrings);
+ 		max_flowrings = le16_to_cpu(ringinfo.max_flowrings);
+ 		max_completionrings = le16_to_cpu(ringinfo.max_completionrings);
+@@ -1308,8 +1429,9 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 		ringinfo.d2h_r_idx_hostaddr.high_addr =
+ 			cpu_to_le32(address >> 32);
+ 
+-		memcpy_toio(devinfo->tcm + devinfo->shared.ring_info_addr,
+-			    &ringinfo, sizeof(ringinfo));
++		brcmf_pcie_toio32(devinfo->tcm +
++				  devinfo->shared.ring_info_addr,
++				  &ringinfo, sizeof(ringinfo));
+ 		brcmf_dbg(PCIE, "Using host memory indices\n");
+ 	}
+ 
+@@ -1344,6 +1466,26 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 		ring_mem_ptr += BRCMF_RING_MEM_SZ;
+ 	}
+ 
++	if (devinfo->bca_ipc) {
++		/* rings the dongle serves with HWA (dhd_prot_set_hwa_attributes) */
++		struct brcmf_pcie_ringbuf **cr = devinfo->shared.commonrings;
++
++		if (devinfo->bca_dcap1 & BRCMF_BCA_CAP_HWA_RXPOST)
++			cr[BRCMF_H2D_MSGRING_RXPOST_SUBMIT]->hwa_bell =
++				BRCMF_BCA_HWA_BELL_RXPOST;
++		if (devinfo->bca_dcap1 & BRCMF_BCA_CAP_HWA_TXCPL)
++			cr[BRCMF_D2H_MSGRING_TX_COMPLETE]->hwa_bell =
++				BRCMF_BCA_HWA_BELL_TXCPL;
++		if (devinfo->bca_dcap1 & BRCMF_BCA_CAP_HWA_RXCPL)
++			cr[BRCMF_D2H_MSGRING_RX_COMPLETE]->hwa_bell =
++				BRCMF_BCA_HWA_BELL_RXCPL |
++				(BRCMF_D2H_MSGRING_RX_COMPLETE - 3) << 8;
++		brcmf_dbg(PCIE, "HWA bells rxpost 0x%x txcpl 0x%x rxcpl 0x%x\n",
++			  cr[BRCMF_H2D_MSGRING_RXPOST_SUBMIT]->hwa_bell,
++			  cr[BRCMF_D2H_MSGRING_TX_COMPLETE]->hwa_bell,
++			  cr[BRCMF_D2H_MSGRING_RX_COMPLETE]->hwa_bell);
++	}
++
+ 	devinfo->shared.max_flowrings = max_flowrings;
+ 	devinfo->shared.max_submissionrings = max_submissionrings;
+ 	devinfo->shared.max_completionrings = max_completionrings;
+@@ -1379,7 +1521,6 @@ static int brcmf_pcie_init_ringbuffers(struct brcmf_pciedev_info *devinfo)
+ 	return -ENOMEM;
+ }
+ 
+-
+ static void
+ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+@@ -1399,12 +1540,161 @@ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ 	}
+ }
+ 
++static void brcmf_pcie_bca_hme_free(struct brcmf_pciedev_info *devinfo)
++{
++	struct device *dev = &devinfo->pdev->dev;
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(devinfo->bca_hme); i++) {
++		/* the HYBRID user is devinfo->hfw_va, freed elsewhere */
++		if (devinfo->bca_hme[i].va && i != BRCMF_BCA_HME_USER_HYBRID)
++			dma_free_coherent(dev, devinfo->bca_hme[i].len,
++					  devinfo->bca_hme[i].va,
++					  devinfo->bca_hme[i].pa);
++		devinfo->bca_hme[i].va = NULL;
++	}
++	if (devinfo->bca_hme_tbl)
++		dma_free_coherent(dev, devinfo->bca_hme_tbl_len,
++				  devinfo->bca_hme_tbl, devinfo->bca_hme_tbl_pa);
++	devinfo->bca_hme_tbl = NULL;
++}
++
++/*
++ * Host Memory Extension (dhd_prot_hme_init): the dongle publishes a
++ * descriptor {u8 ver, u8 users, u16 size, ...} followed by 16-byte user
++ * entries {u8 id, u8 align_log2, u8 bound_log2, u8 rsvd, u16 flags,
++ * u16 pages, char name[8]}. The host allocates pages*4K per user and
++ * hands over a table of 64-bit addresses through the scratch-buffer slot.
++ */
++static int brcmf_pcie_bca_hme_init(struct brcmf_pciedev_info *devinfo)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
++	struct device *dev = &devinfo->pdev->dev;
++	u32 base = devinfo->shared.tcm_base_address;
++	u32 desc, users, i, total = 0;
++
++	desc = brcmf_pcie_read_tcm32(devinfo, base +
++				     BRCMF_BCA_IPC_HME_ADDR_OFFSET);
++	users = brcmf_pcie_read_tcm32(devinfo, desc) >> 8 & 0xff;
++	brcmf_dbg(PCIE, "HME descriptor at 0x%x users %u\n", desc, users);
++	if (!desc || desc >= devinfo->ci->ramsize || !users ||
++	    users > ARRAY_SIZE(devinfo->bca_hme))
++		return -EINVAL;
++	devinfo->bca_hme_users = users;
++
++	devinfo->bca_hme_tbl_len = users * 8;
++	devinfo->bca_hme_tbl = dma_alloc_coherent(dev, devinfo->bca_hme_tbl_len,
++						  &devinfo->bca_hme_tbl_pa,
++						  GFP_KERNEL);
++	if (!devinfo->bca_hme_tbl)
++		return -ENOMEM;
++
++	for (i = 0; i < users; i++) {
++		u32 e = desc + 16 * (i + 1);
++		u32 w0 = brcmf_pcie_read_tcm32(devinfo, e);
++		u32 w1 = brcmf_pcie_read_tcm32(devinfo, e + 4);
++		u32 pages = w1 >> 16, len = pages << 12;
++		char name[9];
++		u32 j;
++
++		for (j = 0; j < 8; j += 4)
++			put_unaligned_le32(brcmf_pcie_read_tcm32(devinfo, e + 8 + j),
++					   name + j);
++		name[8] = 0;
++		brcmf_dbg(PCIE, "HME user %u '%s' pages %u align 2^%u bound 2^%u flags 0x%04x\n",
++			  i, name, pages, (w0 >> 8) & 0xff, (w0 >> 16) & 0xff,
++			  w1 & 0xffff);
++		if (!pages)
++			continue;
++		if (i == BRCMF_BCA_HME_USER_HYBRID) {
++			if (!devinfo->hfw_va || devinfo->hfw_len < len) {
++				brcmf_err(bus, "HME HYBRID user without hybrid fw buffer\n");
++				return -EINVAL;
++			}
++			devinfo->bca_hme[i].va = devinfo->hfw_va;
++			devinfo->bca_hme[i].pa = devinfo->hfw_pa;
++			devinfo->bca_hme[i].len = devinfo->hfw_len;
++		} else {
++			devinfo->bca_hme[i].va =
++				dma_alloc_coherent(dev, len,
++						   &devinfo->bca_hme[i].pa,
++						   GFP_KERNEL);
++			if (!devinfo->bca_hme[i].va) {
++				brcmf_err(bus, "HME user %u: %u bytes failed\n",
++					  i, len);
++				return -ENOMEM;
++			}
++			devinfo->bca_hme[i].len = len;
++		}
++		devinfo->bca_hme_tbl[2 * i] =
++			cpu_to_le32(lower_32_bits(devinfo->bca_hme[i].pa));
++		devinfo->bca_hme_tbl[2 * i + 1] =
++			cpu_to_le32(upper_32_bits(devinfo->bca_hme[i].pa));
++		total += len;
++	}
++	if (!total)
++		return -EINVAL;
++
++	/* HME replaces the legacy D2H scratch buffer slot */
++	brcmf_pcie_write_tcm32(devinfo, base +
++			       BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET,
++			       lower_32_bits(devinfo->bca_hme_tbl_pa));
++	brcmf_pcie_write_tcm32(devinfo, base +
++			       BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET + 4,
++			       upper_32_bits(devinfo->bca_hme_tbl_pa));
++	brcmf_pcie_write_tcm32(devinfo, base +
++			       BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET, total);
++	brcmf_dbg(PCIE, "HME table at %pad, %u bytes total\n",
++		  &devinfo->bca_hme_tbl_pa, total);
++	return 0;
++}
++
++/* Host capabilities, written before hostready (dhd_bus_init) */
++static void brcmf_pcie_bca_write_hcaps(struct brcmf_pciedev_info *devinfo)
++{
++	u32 base = devinfo->shared.tcm_base_address;
++	u32 hcap1 = BRCMF_BCA_IPC_REV | BRCMF_BCA_HCAP1_BASE;
++
++	/* dhd acks HWA unconditionally; host iDMA, per-TID flowrings, BQD off */
++	hcap1 |= devinfo->bca_dcap1 & BRCMF_BCA_HCAP1_MIRROR;
++	hcap1 |= devinfo->bca_dcap1 & BRCMF_BCA_CAP_HWA_MASK;
++	/* dhd_bus_init echoes flowring-per-TID; without it the dongle fails
++	 * "Link SQS per TID Ucast". brcmfmac flowrings are per (DA, TID).
++	 */
++	hcap1 |= devinfo->bca_dcap1 & BRCMF_BCA_CAP_FLOWRING_TID;
++	if (devinfo->bca_hme_users)
++		hcap1 |= BRCMF_BCA_CAP_HME;
++	brcmf_pcie_write_tcm32(devinfo, base + BRCMF_BCA_IPC_HCAP1_OFFSET, hcap1);
++	brcmf_pcie_write_tcm32(devinfo, base + BRCMF_BCA_IPC_HCAP2_OFFSET, 0);
++	brcmf_pcie_write_tcm32(devinfo, base +
++			       BRCMF_BCA_IPC_HOST_PHYSADDR_HI_OFFSET, 0);
++	brcmf_pcie_write_tcm16(devinfo, devinfo->shared.ring_info_addr +
++			       BRCMF_BCA_RINGS_RXPOST_BUFLEN_OFFSET,
++			       BRCMF_BCA_RXPOST_BUFLEN);
++	brcmf_dbg(PCIE, "hcap1 0x%08x hcap2 0\n", hcap1);
++}
++
+ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
+ 	u64 address;
+ 	u32 addr;
+ 
++	if (devinfo->bca_ipc) {
++		int err = 0;
++
++		if (devinfo->bca_dcap1 & BRCMF_BCA_CAP_HME)
++			err = brcmf_pcie_bca_hme_init(devinfo);
++		if (err) {
++			brcmf_err(bus, "BCA IPC: HME init failed %d\n", err);
++			brcmf_pcie_bca_hme_free(devinfo);
++			return err;
++		}
++		brcmf_pcie_bca_write_hcaps(devinfo);
++		if (devinfo->bca_hme_users)
++			return 0;	/* no scratch, no ringupd (HME fields) */
++	}
++
+ 	devinfo->shared.scratch =
+ 		dma_alloc_coherent(&devinfo->pdev->dev,
+ 				   BRCMF_DMA_D2H_SCRATCH_BUF_LEN,
+@@ -1422,6 +1712,9 @@ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ 	       BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET;
+ 	brcmf_pcie_write_tcm32(devinfo, addr, BRCMF_DMA_D2H_SCRATCH_BUF_LEN);
+ 
++	if (devinfo->bca_ipc)
++		return 0;	/* +64/+68 are HME users/size/desc in pcie_ipc_t */
++
+ 	devinfo->shared.ringupd =
+ 		dma_alloc_coherent(&devinfo->pdev->dev,
+ 				   BRCMF_DMA_D2H_RINGUPD_BUF_LEN,
+@@ -1446,7 +1739,6 @@ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ 	return -ENOMEM;
+ }
+ 
+-
+ static void brcmf_pcie_down(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -1466,6 +1758,24 @@ static int brcmf_pcie_preinit(struct device *dev)
+ 	brcmf_pcie_intr_enable(buspub->devinfo);
+ 	brcmf_pcie_hostready(buspub->devinfo);
+ 
++	/*
++	 * BCA HWA: dhd posts RX buffers and rings the RxPost HWA bell only
++	 * after hostready (dhd_prot_init). brcmfmac posted them at attach,
++	 * before hostready; the one-shot bell may have been ignored, so ring
++	 * it again now with the current write index.
++	 */
++	if (buspub->devinfo->bca_ipc) {
++		struct brcmf_pciedev_info *di = buspub->devinfo;
++		struct brcmf_pcie_ringbuf *rp =
++			di->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++
++		if (rp->hwa_bell) {
++			brcmf_pcie_ring_mb_ring_bell(rp);
++			brcmf_dbg(PCIE, "RxPost HWA bell after hostready, w %u\n",
++				  rp->commonring.w_ptr);
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1474,21 +1784,18 @@ static int brcmf_pcie_tx(struct device *dev, struct sk_buff *skb)
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_tx_ctlpkt(struct device *dev, unsigned char *msg,
+ 				uint len)
+ {
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_rx_ctlpkt(struct device *dev, unsigned char *msg,
+ 				uint len)
+ {
+ 	return 0;
+ }
+ 
+-
+ static void brcmf_pcie_wowl_config(struct device *dev, bool enabled)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -1499,7 +1806,6 @@ static void brcmf_pcie_wowl_config(struct device *dev, bool enabled)
+ 	devinfo->wowl_enabled = enabled;
+ }
+ 
+-
+ static size_t brcmf_pcie_get_ramsize(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -1509,7 +1815,6 @@ static size_t brcmf_pcie_get_ramsize(struct device *dev)
+ 	return devinfo->ci->ramsize - devinfo->ci->srsize;
+ }
+ 
+-
+ static int brcmf_pcie_get_memdump(struct device *dev, void *data, size_t len)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -1595,7 +1900,6 @@ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+ 	.debugfs_create = brcmf_pcie_debugfs_create,
+ };
+ 
+-
+ static void
+ brcmf_pcie_adjust_ramsize(struct brcmf_pciedev_info *devinfo, u8 *data,
+ 			  u32 data_len)
+@@ -1617,7 +1921,6 @@ brcmf_pcie_adjust_ramsize(struct brcmf_pciedev_info *devinfo, u8 *data,
+ 	devinfo->ci->ramsize = newsize;
+ }
+ 
+-
+ static int
+ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 			       u32 sharedram_addr)
+@@ -1632,6 +1935,20 @@ brcmf_pcie_init_share_ram_info(struct brcmf_pciedev_info *devinfo,
+ 	shared->flags = brcmf_pcie_read_tcm32(devinfo, sharedram_addr);
+ 	shared->version = (u8)(shared->flags & BRCMF_PCIE_SHARED_VERSION_MASK);
+ 	brcmf_dbg(PCIE, "PCIe protocol version %d\n", shared->version);
++	devinfo->bca_ipc = false;
++	devinfo->bca_cwi = false;
++	if (shared->version == BRCMF_BCA_IPC_REV) {
++		devinfo->bca_ipc = true;
++		devinfo->bca_dcap1 = brcmf_pcie_read_tcm32(devinfo, sharedram_addr +
++						BRCMF_BCA_IPC_DCAP1_OFFSET);
++		devinfo->bca_dcap2 = brcmf_pcie_read_tcm32(devinfo, sharedram_addr +
++						BRCMF_BCA_IPC_DCAP2_OFFSET);
++		brcmf_dbg(PCIE, "BCA PCIe IPC rev 0x%02x flags 0x%08x dcap1 0x%08x dcap2 0x%08x\n",
++			  shared->version, shared->flags, devinfo->bca_dcap1,
++			  devinfo->bca_dcap2);
++		/* legacy work-item formats are the pre-v7 msgbuf layout */
++		shared->version = 6;
++	}
+ 	if ((shared->version > BRCMF_PCIE_MAX_SHARED_VERSION) ||
+ 	    (shared->version < BRCMF_PCIE_MIN_SHARED_VERSION)) {
+ 		brcmf_err(bus, "Unsupported PCIE version %d\n",
+@@ -1687,12 +2004,115 @@ brcmf_pcie_provide_random_bytes(struct brcmf_pciedev_info *devinfo, u32 address)
+ 	u8 randbuf[BRCMF_RANDOM_SEED_LENGTH];
+ 
+ 	get_random_bytes(randbuf, BRCMF_RANDOM_SEED_LENGTH);
+-	memcpy_toio(devinfo->tcm + address, randbuf, BRCMF_RANDOM_SEED_LENGTH);
++	brcmf_pcie_toio32(devinfo->tcm + address, randbuf, BRCMF_RANDOM_SEED_LENGTH);
++}
++
++/*
++ * BCA hybrid firmware (dhd 17.10 dhdpcie_hybridfw_download), e.g. BCM6715
++ * rtecdc.bin: le32 magic "LFOC", then sections {le32 type, le32 len, data}.
++ * type 0: dongle image, downloaded to rambase as usual;
++ * type 1: code the dongle executes from host memory over PCIe. Copied to a
++ *         DMA buffer whose address is handed over below the NVRAM.
++ */
++#define BRCMF_HYBRIDFW_MAGIC		0x434f464c	/* "LFOC" */
++#define BRCMF_HYBRIDFW_LOC_MAGIC	0xfeed10c5
++
++static int brcmf_pcie_hybridfw_parse(struct brcmf_pciedev_info *devinfo,
++				     const struct firmware *fw,
++				     const u8 **img, u32 *img_len)
++{
++	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
++	const u8 *d = fw->data;
++	size_t off = 4;
++
++	*img = fw->data;
++	*img_len = fw->size;
++	if (fw->size < 4 || get_unaligned_le32(d) != BRCMF_HYBRIDFW_MAGIC)
++		return 0;
++
++	*img = NULL;
++	while (off + 8 <= fw->size) {
++		u32 type = get_unaligned_le32(d + off);
++		u32 len = get_unaligned_le32(d + off + 4);
++
++		off += 8;
++		if (len > fw->size - off) {
++			brcmf_err(bus, "hybridfw: section %u truncated\n", type);
++			return -EINVAL;
++		}
++		brcmf_dbg(PCIE, "hybridfw: section %u len %u\n", type, len);
++		if (type == 0) {
++			*img = d + off;
++			*img_len = len;
++		} else if (type == 1 && len) {
++			if (devinfo->hfw_va && devinfo->hfw_len < len) {
++				dma_free_coherent(&devinfo->pdev->dev,
++						  devinfo->hfw_len,
++						  devinfo->hfw_va,
++						  devinfo->hfw_pa);
++				devinfo->hfw_va = NULL;
++			}
++			if (!devinfo->hfw_va) {
++				devinfo->hfw_va =
++					dma_alloc_coherent(&devinfo->pdev->dev,
++							   PAGE_ALIGN(len),
++							   &devinfo->hfw_pa,
++							   GFP_KERNEL);
++				if (!devinfo->hfw_va)
++					return -ENOMEM;
++			}
++			devinfo->hfw_len = PAGE_ALIGN(len);
++			memcpy(devinfo->hfw_va, d + off, len);
++			brcmf_info("hybridfw: host section %u bytes at %pad\n",
++				   len, &devinfo->hfw_pa);
++		}
++		off += len;
++	}
++	if (!*img) {
++		brcmf_err(bus, "hybridfw: no dongle image section\n");
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/*
++ * The BCM63178 PCIe RC aborts multi-word (ldm/stm burst) accesses to the
++ * dongle BARs, which memcpy_{to,from}io use. Copy 32 bits at a time.
++ */
++static void brcmf_pcie_toio32(void __iomem *dst, const void *src, size_t len)
++{
++	const u8 *s = src;
++	size_t i;
++
++	for (i = 0; i + 4 <= len; i += 4)
++		iowrite32(get_unaligned_le32(s + i), dst + i);
++	if (i < len) {
++		u8 t[4] = { 0 };
++
++		memcpy(t, s + i, len - i);
++		iowrite32(get_unaligned_le32(t), dst + i);
++	}
++}
++
++static void brcmf_pcie_fromio32(void *dst, const void __iomem *src, size_t len)
++{
++	u8 *d = dst;
++	size_t i;
++
++	for (i = 0; i + 4 <= len; i += 4)
++		put_unaligned_le32(ioread32(src + i), d + i);
++	if (i < len) {
++		u8 t[4];
++
++		put_unaligned_le32(ioread32(src + i), t);
++		memcpy(d + i, t, len - i);
++	}
+ }
+ 
+ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+-					const struct firmware *fw, void *nvram,
+-					u32 nvram_len)
++					const struct firmware *fw,
++					const u8 *img, u32 img_len,
++					void *nvram, u32 nvram_len)
+ {
+ 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
+ 	u32 sharedram_addr;
+@@ -1708,11 +2128,13 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 		return err;
+ 
+ 	brcmf_dbg(PCIE, "Download FW %s\n", devinfo->fw_name);
+-	memcpy_toio(devinfo->tcm + devinfo->ci->rambase,
+-		    (void *)fw->data, fw->size);
++	brcmf_pcie_toio32(devinfo->tcm + devinfo->ci->rambase, (void *)img, img_len);
+ 
+-	resetintr = get_unaligned_le32(fw->data);
++	resetintr = get_unaligned_le32(img);
+ 	release_firmware(fw);
++	brcmf_dbg(PCIE, "rambase 0x%x ramsize 0x%x img %u resetintr 0x%08x nvram %u\n",
++		  devinfo->ci->rambase, devinfo->ci->ramsize, img_len,
++		  resetintr, nvram_len);
+ 
+ 	/* reset last 4 bytes of RAM address. to be used for shared
+ 	 * area. This identifies when FW is running
+@@ -1723,9 +2145,24 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 		brcmf_dbg(PCIE, "Download NVRAM %s\n", devinfo->nvram_name);
+ 		address = devinfo->ci->rambase + devinfo->ci->ramsize -
+ 			  nvram_len;
+-		memcpy_toio(devinfo->tcm + address, nvram, nvram_len);
++		brcmf_pcie_toio32(devinfo->tcm + address, nvram, nvram_len);
+ 		brcmf_fw_nvram_free(nvram);
+ 
++		if (devinfo->hfw_va) {
++			__le32 loc[5] = {
++				cpu_to_le32(lower_32_bits(devinfo->hfw_pa)),
++				cpu_to_le32(upper_32_bits(devinfo->hfw_pa)),
++				cpu_to_le32(devinfo->hfw_len),
++				cpu_to_le32(sizeof(u32) * 3),
++				cpu_to_le32(BRCMF_HYBRIDFW_LOC_MAGIC),
++			};
++
++			address -= sizeof(loc);
++			brcmf_pcie_toio32(devinfo->tcm + address, loc, sizeof(loc));
++			brcmf_dbg(PCIE, "hybridfw loc at 0x%x: pa %pad len 0x%x\n",
++				  address, &devinfo->hfw_pa, devinfo->hfw_len);
++		}
++
+ 		if (devinfo->fwseed) {
+ 			size_t rand_len = BRCMF_RANDOM_SEED_LENGTH;
+ 			struct brcmf_random_seed_footer footer = {
+@@ -1739,8 +2176,8 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 			brcmf_dbg(PCIE, "Download random seed\n");
+ 
+ 			address -= sizeof(footer);
+-			memcpy_toio(devinfo->tcm + address, &footer,
+-				    sizeof(footer));
++			brcmf_pcie_toio32(devinfo->tcm + address, &footer,
++					  sizeof(footer));
+ 
+ 			address -= rand_len;
+ 			brcmf_pcie_provide_random_bytes(devinfo, address);
+@@ -1783,7 +2220,6 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
+ 	return (brcmf_pcie_init_share_ram_info(devinfo, sharedram_addr));
+ }
+ 
+-
+ static int brcmf_pcie_get_resource(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct pci_dev *pdev = devinfo->pdev;
+@@ -1829,9 +2265,16 @@ static int brcmf_pcie_get_resource(struct brcmf_pciedev_info *devinfo)
+ 	return 0;
+ }
+ 
++static void brcmf_pcie_bca_hme_free(struct brcmf_pciedev_info *devinfo);
+ 
+ static void brcmf_pcie_release_resource(struct brcmf_pciedev_info *devinfo)
+ {
++	brcmf_pcie_bca_hme_free(devinfo);
++	if (devinfo->hfw_va) {
++		dma_free_coherent(&devinfo->pdev->dev, devinfo->hfw_len,
++				  devinfo->hfw_va, devinfo->hfw_pa);
++		devinfo->hfw_va = NULL;
++	}
+ 	if (devinfo->tcm)
+ 		iounmap(devinfo->tcm);
+ 	if (devinfo->regs)
+@@ -1840,7 +2283,6 @@ static void brcmf_pcie_release_resource(struct brcmf_pciedev_info *devinfo)
+ 	pci_disable_device(devinfo->pdev);
+ }
+ 
+-
+ static u32 brcmf_pcie_buscore_prep_addr(const struct pci_dev *pdev, u32 addr)
+ {
+ 	u32 ret_addr;
+@@ -1852,7 +2294,6 @@ static u32 brcmf_pcie_buscore_prep_addr(const struct pci_dev *pdev, u32 addr)
+ 	return ret_addr;
+ }
+ 
+-
+ static u32 brcmf_pcie_buscore_read32(void *ctx, u32 addr)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)ctx;
+@@ -1861,7 +2302,6 @@ static u32 brcmf_pcie_buscore_read32(void *ctx, u32 addr)
+ 	return brcmf_pcie_read_reg32(devinfo, addr);
+ }
+ 
+-
+ static void brcmf_pcie_buscore_write32(void *ctx, u32 addr, u32 value)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)ctx;
+@@ -1870,13 +2310,11 @@ static void brcmf_pcie_buscore_write32(void *ctx, u32 addr, u32 value)
+ 	brcmf_pcie_write_reg32(devinfo, addr, value);
+ }
+ 
+-
+ static int brcmf_pcie_buscoreprep(void *ctx)
+ {
+ 	return brcmf_pcie_get_resource(ctx);
+ }
+ 
+-
+ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
+ {
+ 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)ctx;
+@@ -1888,7 +2326,7 @@ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
+ 
+ 	/* reginfo is not ready yet */
+ 	core = brcmf_chip_get_core(chip, BCMA_CORE_PCIE2);
+-	if (core->rev >= 64)
++	if (brcmf_pcie_use_64_regs(chip, core))
+ 		reg = BRCMF_PCIE_64_PCIE2REG_MAILBOXINT;
+ 	else
+ 		reg = BRCMF_PCIE_PCIE2REG_MAILBOXINT;
+@@ -1900,7 +2338,6 @@ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
+ 	return 0;
+ }
+ 
+-
+ static void brcmf_pcie_buscore_activate(void *ctx, struct brcmf_chip *chip,
+ 					u32 rstvec)
+ {
+@@ -1909,7 +2346,6 @@ static void brcmf_pcie_buscore_activate(void *ctx, struct brcmf_chip *chip,
+ 	brcmf_pcie_write_tcm32(devinfo, 0, rstvec);
+ }
+ 
+-
+ static const struct brcmf_buscore_ops brcmf_pcie_buscore_ops = {
+ 	.prepare = brcmf_pcie_buscoreprep,
+ 	.reset = brcmf_pcie_buscore_reset,
+@@ -2140,6 +2576,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 			     struct brcmf_fw_request *fwreq)
+ {
+ 	const struct firmware *fw;
++	const u8 *img;
++	u32 img_len;
+ 	void *nvram;
+ 	struct brcmf_bus *bus;
+ 	struct brcmf_pciedev *pcie_bus_dev;
+@@ -2177,9 +2615,16 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 	 * the device is shared and the devision is determined by FW. Parse
+ 	 * the firmware and adjust the chip memory size now.
+ 	 */
+-	brcmf_pcie_adjust_ramsize(devinfo, (u8 *)fw->data, fw->size);
++	ret = brcmf_pcie_hybridfw_parse(devinfo, fw, &img, &img_len);
++	if (ret) {
++		release_firmware(fw);
++		brcmf_fw_nvram_free(nvram);
++		goto fail;
++	}
++	brcmf_pcie_adjust_ramsize(devinfo, (u8 *)img, img_len);
+ 
+-	ret = brcmf_pcie_download_fw_nvram(devinfo, fw, nvram, nvram_len);
++	ret = brcmf_pcie_download_fw_nvram(devinfo, fw, img, img_len,
++					   nvram, nvram_len);
+ 	if (ret)
+ 		goto fail;
+ 
+@@ -2213,7 +2658,21 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
+ 
+ 	bus->msgbuf->rx_dataoffset = devinfo->shared.rx_dataoffset;
+ 	bus->msgbuf->max_rxbufpost = devinfo->shared.max_rxbufpost;
++	/* BCA dongles offer 2047; ioctl/event buffers share the rx pktids */
++	if (devinfo->bca_ipc &&
++	    bus->msgbuf->max_rxbufpost > BRCMF_BCA_MAX_RXBUFPOST)
++		bus->msgbuf->max_rxbufpost = BRCMF_BCA_MAX_RXBUFPOST;
+ 	bus->msgbuf->max_flowrings = devinfo->shared.max_flowrings;
++	bus->msgbuf->bca_flags = 0;
++	if (devinfo->bca_cwi) {
++		bus->msgbuf->bca_flags |= BRCMF_BUS_BCA_CWI;
++		if (devinfo->shared.flags & BRCMF_BCA_FLAG_TXPOST32)
++			bus->msgbuf->bca_flags |= BRCMF_BUS_BCA_TXPOST32;
++		if (devinfo->shared.flags & BRCMF_BCA_FLAG_8023)
++			bus->msgbuf->bca_flags |= BRCMF_BUS_BCA_8023;
++		brcmf_dbg(PCIE, "msgbuf BCA flags 0x%x\n",
++			  bus->msgbuf->bca_flags);
++	}
+ 
+ 	init_waitqueue_head(&devinfo->mbdata_resp_wait);
+ 
+@@ -2475,7 +2934,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	}
+ 
+ 	core = brcmf_chip_get_core(devinfo->ci, BCMA_CORE_PCIE2);
+-	if (core->rev >= 64)
++	if (brcmf_pcie_use_64_regs(devinfo->ci, core))
+ 		devinfo->reginfo = &brcmf_reginfo_64;
+ 	else
+ 		devinfo->reginfo = &brcmf_reginfo_default;
+@@ -2578,7 +3037,6 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	return ret;
+ }
+ 
+-
+ static void
+ brcmf_pcie_remove(struct pci_dev *pdev)
+ {
+@@ -2629,10 +3087,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 	dev_set_drvdata(&pdev->dev, NULL);
+ }
+ 
+-
+ #ifdef CONFIG_PM
+ 
+-
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -2666,7 +3122,6 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	return 0;
+ }
+ 
+-
+ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -2708,7 +3163,6 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	return err;
+ }
+ 
+-
+ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+ 	.suspend = brcmf_pcie_pm_enter_D3,
+ 	.resume = brcmf_pcie_pm_leave_D3,
+@@ -2716,10 +3170,8 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
+ 	.restore = brcmf_pcie_pm_leave_D3,
+ };
+ 
+-
+ #endif /* CONFIG_PM */
+ 
+-
+ #define BRCMF_PCIE_DEVICE(dev_id, fw_vend) \
+ 	{ \
+ 		PCI_DEVICE(BRCM_PCIE_VENDOR_ID_BROADCOM, (dev_id)), \
+@@ -2759,6 +3211,10 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_2G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_5G_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_6715_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_6715_D11AX_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_6715_2G_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_6715_5G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4371_DEVICE_ID, WCC),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43596_DEVICE_ID, CYW),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4377_DEVICE_ID, WCC_SEED),
+@@ -2769,10 +3225,8 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
+ 	{ /* end: all zeroes */ }
+ };
+ 
+-
+ MODULE_DEVICE_TABLE(pci, brcmf_pcie_devid_table);
+ 
+-
+ static struct pci_driver brcmf_pciedrvr = {
+ 	.name = KBUILD_MODNAME,
+ 	.id_table = brcmf_pcie_devid_table,
+@@ -2784,14 +3238,12 @@ static struct pci_driver brcmf_pciedrvr = {
+ 	.driver.coredump = brcmf_dev_coredump,
+ };
+ 
+-
+ int brcmf_pcie_register(void)
+ {
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 	return pci_register_driver(&brcmf_pciedrvr);
+ }
+ 
+-
+ void brcmf_pcie_exit(void)
+ {
+ 	brcmf_dbg(PCIE, "Enter\n");
+-- 
+2.43.0
+

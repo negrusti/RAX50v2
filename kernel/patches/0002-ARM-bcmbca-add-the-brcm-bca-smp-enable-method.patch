@@ -1,0 +1,305 @@
+From dfa6607444b936bbeee6686b93dcc6dfb79a9152 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:46 +0000
+Subject: [PATCH 02/16] ARM: bcmbca: add the brcm,bca-smp enable method
+
+CFE on the ARMv7 BCMBCA SoCs (BCM63178, BCM6755, ...) has no PSCI. It
+parks the secondary cores in WFI; after a wakeup SGI each core reads a
+mailbox register (cpu-release-addr, 0xff800568 on BCM63178) and jumps to
+the physical address found there. The SGI may wake every parked core, so
+they wait in a holding pen until released one at a time.
+
+CPU hotplug, which ARM requires before it will kexec from an SMP kernel,
+parks an offlined core in a small loop copied to reserved low memory
+that behaves like CFE: it polls the mailbox and jumps when the next
+kernel (or a later online) writes an entry address there.
+---
+ arch/arm/mach-bcm/Makefile         |   1 +
+ arch/arm/mach-bcm/bcmbca_headsmp.S |  64 ++++++++++
+ arch/arm/mach-bcm/bcmbca_smp.c     | 193 +++++++++++++++++++++++++++++
+ 3 files changed, 258 insertions(+)
+ create mode 100644 arch/arm/mach-bcm/bcmbca_headsmp.S
+ create mode 100644 arch/arm/mach-bcm/bcmbca_smp.c
+
+diff --git a/arch/arm/mach-bcm/Makefile b/arch/arm/mach-bcm/Makefile
+index 6baedf4c6..1040983c5 100644
+--- a/arch/arm/mach-bcm/Makefile
++++ b/arch/arm/mach-bcm/Makefile
+@@ -60,4 +60,5 @@ endif
+ ifeq ($(CONFIG_ARCH_BCMBCA),y)
+ obj-$(CONFIG_DEBUG_BCMBCA)	+= board_bcmbca.o
+ obj-$(CONFIG_SMP)		+= bcm63xx_smp.o bcm63xx_pmb.o
++obj-$(CONFIG_SMP)		+= bcmbca_smp.o bcmbca_headsmp.o
+ endif
+diff --git a/arch/arm/mach-bcm/bcmbca_headsmp.S b/arch/arm/mach-bcm/bcmbca_headsmp.S
+new file mode 100644
+index 000000000..0f1075986
+--- /dev/null
++++ b/arch/arm/mach-bcm/bcmbca_headsmp.S
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Secondary CPU entry for BCMBCA SoCs booted by CFE without PSCI.
++ *
++ * CFE parks the secondaries in WFI; on a wakeup interrupt each one reads a
++ * mailbox and jumps, MMU and caches off and in ARM state, to the physical
++ * address found there. The interrupt can wake every parked CPU at once, so
++ * they all come here and spin until bcmbca_pen_release names their MPIDR.
++ */
++#include <linux/linkage.h>
++#include <linux/init.h>
++#include <asm/assembler.h>
++
++	.arm
++ENTRY(bcmbca_secondary_startup)
++ ARM_BE8(setend	be)
++	mrc	p15, 0, r0, c0, c0, 5		@ MPIDR
++	bic	r0, r0, #0xff000000		@ affinity fields only
++	/*
++	 * Address of the pen, position-independent (we run at the physical
++	 * address). Not adr_l: in a THUMB2 kernel it assumes Thumb PC offsets.
++	 */
++	adr	r5, 2f
++	ldr	r6, [r5]
++	add	r6, r6, r5
++1:	ldr	r7, [r6]
++	cmp	r7, r0
++	bne	1b
++	b	secondary_startup
++ENDPROC(bcmbca_secondary_startup)
++
++	.align	2
++2:	.long	bcmbca_pen_release - 2b
++
++/*
++ * Park loop for an offlined secondary (CPU hotplug, kexec). cpu_die copies
++ * nothing: bcmbca_smp_boot_secondary installs this blob once into reserved
++ * low memory, and the dying CPU soft_restart()s into it with the MMU and
++ * caches off. It does what CFE does for a parked core, so the next kernel
++ * (or a later online) releases it the same way: wait for a non-zero entry
++ * address in the mailbox and jump there in ARM state. Before waiting it
++ * stores BCMBCA_PARKED in its slot so cpu_kill knows it left kernel memory.
++ * Position-independent: it only runs from its copy.
++ */
++	.arm
++	.align	3
++ENTRY(bcmbca_park)
++	mrc	p15, 0, r0, c0, c0, 5		@ MPIDR
++	and	r0, r0, #3			@ core number
++	adr	r1, bcmbca_park_flags
++	ldr	r2, 3f
++	str	r2, [r1, r0, lsl #2]		@ uncached: goes straight to DRAM
++	dsb
++	ldr	r1, 4f
++1:	ldr	r0, [r1]			@ mailbox, zeroed by cpu_die
++	cmp	r0, #0
++	beq	1b
++	bx	r0
++	.align	2
++3:	.long	0x5041524b			@ "PARK"
++4:	.long	0xff800568			@ CFE secondary mailbox (GPIO GeneralPurpose)
++ENTRY(bcmbca_park_flags)
++	.long	0, 0, 0, 0
++ENTRY(bcmbca_park_end)
+diff --git a/arch/arm/mach-bcm/bcmbca_smp.c b/arch/arm/mach-bcm/bcmbca_smp.c
+new file mode 100644
+index 000000000..99dafe9b4
+--- /dev/null
++++ b/arch/arm/mach-bcm/bcmbca_smp.c
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * "brcm,bca-smp" enable method: secondary CPU release for BCMBCA ARMv7 SoCs
++ * (BCM63178, BCM6755, ...) booted by Broadcom CFE without PSCI.
++ *
++ * Each secondary's DT node gives cpu-release-addr, the 32-bit mailbox CFE
++ * reads after a wakeup SGI (0xff800568 on BCM63178, a GPIO block
++ * GeneralPurpose register). Because the SGI can wake every parked CPU, all of
++ * them enter bcmbca_secondary_startup and wait in a holding pen until
++ * bcmbca_pen_release holds their MPIDR; the released CPU writes -1 back from
++ * smp_secondary_init so the boot CPU knows it made it.
++ *
++ * CPU hotplug (and so kexec, which ARM refuses on SMP without cpu_kill):
++ * a dying secondary zeroes its mailbox and soft_restart()s into a park loop
++ * copied to reserved low memory (cfe-low in the board DT), which waits for
++ * a non-zero mailbox exactly like CFE. A later online, or the kernel
++ * started by kexec, releases it through the same mailbox and pen.
++ */
++#include <linux/cache.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/of.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++
++#include <asm/cacheflush.h>
++#include <asm/cputype.h>
++#include <asm/smp.h>
++#include <asm/smp_plat.h>
++#include <asm/system_misc.h>
++
++extern void bcmbca_secondary_startup(void);
++extern char bcmbca_park[], bcmbca_park_flags[], bcmbca_park_end[];
++
++/* inside the 0..0x14000 cfe-low reservation, above the kexec DTB (0x8000) */
++#define BCMBCA_PARK_PHYS	0xf000
++#define BCMBCA_PARKED		0x5041524b
++
++static void __iomem *bcmbca_mbox[NR_CPUS];
++
++/* read by secondaries running with caches off: always clean after a write */
++int bcmbca_pen_release __cacheline_aligned = -1;
++
++static DEFINE_RAW_SPINLOCK(bcmbca_boot_lock);
++
++static void bcmbca_write_pen_release(int val)
++{
++	WRITE_ONCE(bcmbca_pen_release, val);
++	/* order the store before the cache clean that publishes it */
++	smp_wmb();
++	sync_cache_w(&bcmbca_pen_release);
++}
++
++static int bcmbca_release_addr(unsigned int cpu, phys_addr_t *addr)
++{
++	struct device_node *np = of_get_cpu_node(cpu, NULL);
++	u64 a64;
++	u32 a32;
++	int ret = -ENOENT;
++
++	if (!np)
++		return -ENODEV;
++	if (!of_property_read_u64(np, "cpu-release-addr", &a64)) {
++		*addr = a64;
++		ret = 0;
++	} else if (!of_property_read_u32(np, "cpu-release-addr", &a32)) {
++		*addr = a32;
++		ret = 0;
++	}
++	of_node_put(np);
++	if (ret)
++		pr_err("bcmbca-smp: CPU%u has no cpu-release-addr\n", cpu);
++	return ret;
++}
++
++static void bcmbca_install_park(void)
++{
++	static bool done;
++	void *dst = __va(BCMBCA_PARK_PHYS);
++	size_t len = bcmbca_park_end - bcmbca_park;
++
++	if (done)
++		return;
++	memcpy(dst, bcmbca_park, len);	/* flags start out 0 */
++	__sync_cache_range_w(dst, len);	/* runs with caches off */
++	done = true;
++}
++
++static void bcmbca_smp_secondary_init(unsigned int cpu)
++{
++	/* tell the boot CPU we are out of the pen */
++	bcmbca_write_pen_release(-1);
++
++	/* make sure the boot CPU has finished bcmbca_smp_boot_secondary() */
++	raw_spin_lock(&bcmbca_boot_lock);
++	raw_spin_unlock(&bcmbca_boot_lock);
++}
++
++static int bcmbca_smp_boot_secondary(unsigned int cpu, struct task_struct *idle)
++{
++	unsigned long timeout;
++	phys_addr_t addr;
++	void __iomem *mbox;
++	int ret;
++
++	ret = bcmbca_release_addr(cpu, &addr);
++	if (ret)
++		return ret;
++
++	mbox = bcmbca_mbox[cpu];
++	if (!mbox) {
++		/* kept mapped: cpu_die needs it with no chance to sleep */
++		mbox = ioremap(addr, sizeof(u32));
++		if (!mbox)
++			return -ENOMEM;
++		bcmbca_mbox[cpu] = mbox;
++	}
++	bcmbca_install_park();
++
++	raw_spin_lock(&bcmbca_boot_lock);
++
++	/* CFE (or our park loop) jumps in ARM state with the MMU off */
++	writel_relaxed(__pa_symbol(bcmbca_secondary_startup) & ~1UL, mbox);
++	dsb(sy);
++
++	bcmbca_write_pen_release(cpu_logical_map(cpu));
++	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++
++	timeout = jiffies + HZ;
++	while (time_before(jiffies, timeout)) {
++		/* pairs with the secondary's write of -1 to the pen */
++		smp_rmb();
++		if (READ_ONCE(bcmbca_pen_release) == -1)
++			break;
++		udelay(10);
++	}
++	ret = READ_ONCE(bcmbca_pen_release) == -1 ? 0 : -ETIMEDOUT;
++	if (ret) {
++		pr_err("bcmbca-smp: CPU%u did not leave the holding pen\n", cpu);
++		bcmbca_write_pen_release(-1);
++	}
++
++	raw_spin_unlock(&bcmbca_boot_lock);
++	return ret;
++}
++
++#ifdef CONFIG_HOTPLUG_CPU
++static u32 *bcmbca_park_flag(unsigned int cpu)
++{
++	return (u32 *)__va(BCMBCA_PARK_PHYS + (bcmbca_park_flags - bcmbca_park)) +
++	       (MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 0) & 3);
++}
++
++static void bcmbca_smp_cpu_die(unsigned int cpu)
++{
++	/* the park loop waits for the next entry address, not the old one */
++	writel_relaxed(0, bcmbca_mbox[cpu]);
++	dsb(sy);
++	soft_restart(BCMBCA_PARK_PHYS);
++}
++
++static int bcmbca_smp_cpu_kill(unsigned int cpu)
++{
++	u32 *flag = bcmbca_park_flag(cpu);
++	unsigned long timeout = jiffies + HZ;
++
++	/* wait until the CPU runs from the park page, out of kernel memory */
++	do {
++		sync_cache_r(flag);
++		if (READ_ONCE(*flag) == BCMBCA_PARKED) {
++			WRITE_ONCE(*flag, 0);
++			sync_cache_w(flag);
++			return 1;
++		}
++		udelay(10);
++	} while (time_before(jiffies, timeout));
++
++	pr_err("bcmbca-smp: CPU%u did not reach the park loop\n", cpu);
++	return 0;
++}
++#endif
++
++static const struct smp_operations bcmbca_smp_ops __initconst = {
++	.smp_secondary_init	= bcmbca_smp_secondary_init,
++	.smp_boot_secondary	= bcmbca_smp_boot_secondary,
++#ifdef CONFIG_HOTPLUG_CPU
++	.cpu_die		= bcmbca_smp_cpu_die,
++	.cpu_kill		= bcmbca_smp_cpu_kill,
++#endif
++};
++
++CPU_METHOD_OF_DECLARE(bcmbca_smp, "brcm,bca-smp", &bcmbca_smp_ops);
+-- 
+2.43.0
+

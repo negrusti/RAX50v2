@@ -1,0 +1,28 @@
+From 8f0161ebcecfe6f89049b7df6a830813ecbfee95 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:46 +0000
+Subject: [PATCH 01/16] ARM: bcmbca: link the kernel at 0x18000
+
+Broadcom CFE on BCMBCA boards decompresses the kernel to physical 0x18000
+and places the DTB at 0x8000, so the default 0x8000 text offset collides
+with the DTB. Use the offset CFE expects.
+---
+ arch/arm/Makefile | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index 573813ef5..4122367ad 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -162,6 +162,8 @@ CHECKFLAGS	+= -D__arm__
+ textofs-y	:= 0x00008000
+ # RTD1195 has Boot ROM at start of address space
+ textofs-$(CONFIG_ARCH_REALTEK)  := 0x00108000
++# Broadcom CFE (BCMBCA) loads the kernel at 0x18000 and the DTB at 0x8000
++textofs-$(CONFIG_ARCH_BCMBCA) := 0x00018000
+ # SA1111 DMA bug: we don't want the kernel to live in precious DMA-able memory
+ ifeq ($(CONFIG_ARCH_SA1100),y)
+ textofs-$(CONFIG_SA1111) := 0x00208000
+-- 
+2.43.0
+

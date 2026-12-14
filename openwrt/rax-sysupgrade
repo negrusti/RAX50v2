@@ -1,0 +1,122 @@
+#!/bin/sh
+# rax-sysupgrade [-n] [-c config.tgz] <sysupgrade.tar>
+# Write a RAX50v2 sysupgrade image into the backup image slot and make CFE boot it next.
+#  - The running slot ("firmware") is never written.
+#  - The backup slot's METADATA is removed first: until the new METADATA is written last, CFE sees
+#    only one valid image and keeps booting the running one.
+#  - CFE boots the slot with the higher METADATA sequence ((n + 1) % 1000; 0 beats 999).
+#  - The boot ROM loads cferam.000 from the slot, so only the stock cferam is accepted.
+# -n: check the image and print the plan, write nothing.
+# -c: OpenWrt settings archive (sysupgrade -b) to restore on the new slot's first boot: it is put at the
+#     root of the new rootfs_data volume as sysupgrade.tgz, where fstools/preinit pick it up (as in
+#     OpenWrt's nand_restore_config). Used by /lib/upgrade/platform.sh for `sysupgrade` / LuCI.
+CFERAM_MD5=4e0ad9f0b3106d5748f840e61f549139
+LEB=126976
+DRY=; CONF=
+while :; do
+	case "$1" in
+	-n) DRY=1; shift;;
+	-c) CONF=$2; shift 2;;
+	*) break;;
+	esac
+done
+IMG=$1
+die() { echo "rax-sysupgrade: $*" >&2; exit 1; }
+say() { echo "rax-sysupgrade: $*"; echo "[sysupgrade] $*" > /dev/kmsg; }
+[ -f "$IMG" ] || die "usage: rax-sysupgrade [-n] [-c config.tgz] sysupgrade.tar"
+[ -z "$CONF" ] || [ -s "$CONF" ] || die "settings archive $CONF missing"
+# OpenWrt's BusyBox has no UBI applets: use the static RAX BusyBox shipped next to this script
+for a in ubiattach ubidetach ubimkvol ubirmvol ubiupdatevol; do
+	command -v $a > /dev/null 2>&1 || eval "$a() { /usr/sbin/busybox-rax $a \"\$@\"; }"
+done
+
+mtdnum() { sed -n "s/^mtd\([0-9]*\): .* \"$1\"\$/\1/p" /proc/mtd; }
+ubidev_of() {	# UBI device attached to MTD $1
+	for d in /sys/class/ubi/ubi[0-9]*; do
+		[ -f "$d/mtd_num" ] && [ "$(cat $d/mtd_num)" = "$1" ] && { basename $d; return; }
+	done
+}
+vol_of() {	# volume node of UBI device $1 named $2
+	for v in /sys/class/ubi/$1_*; do
+		[ "$(cat $v/name 2>/dev/null)" = "$2" ] && { basename $v; return; }
+	done
+}
+lebs() { echo $(( ($1 + LEB - 1) / LEB )); }
+
+FW=$(mtdnum firmware); BK=$(mtdnum backup)
+[ -n "$FW" ] && [ -n "$BK" ] || die "no firmware/backup partitions (no brcm_blparms from CFE?)"
+FD=$(ubidev_of $FW)
+[ -n "$FD" ] || die "the running slot (mtd$FW) is not attached (ubi.mtd=firmware)"
+MV=$(vol_of $FD METADATA)
+[ -n "$MV" ] || die "running slot has no METADATA volume"
+CUR=$(raxmeta show /dev/$MV) || die "running slot METADATA: $CUR"
+SEQ=${CUR##*seq=}; SEQ=${SEQ%% *}
+SEQ=$(echo "$SEQ" | sed 's/^0*//'); SEQ=${SEQ:-0}
+NEXT=$(( (SEQ + 1) % 1000 ))
+
+T=/tmp/sysupgrade
+rm -rf $T && mkdir -p $T || die "no space in /tmp"
+tar -xf "$IMG" -C $T || die "cannot unpack $IMG"
+D=$T/sysupgrade-rax50v2
+grep -qx BOARD=rax50v2 $D/CONTROL 2>/dev/null || die "not a RAX50v2 sysupgrade image"
+for f in bootfs root; do [ -s $D/$f ] || die "image has no $f"; done
+for f in bootfs root; do
+	want=$(sed -n "s/^MD5_$f=//p" $D/CONTROL)
+	[ "$(md5sum < $D/$f | cut -d' ' -f1)" = "$want" ] || die "$f checksum mismatch"
+done
+[ "$(raxmeta get $D/bootfs cferam.000 | md5sum | cut -d' ' -f1)" = $CFERAM_MD5 ] ||
+	die "bootfs cferam.000 is not the stock one: refusing (the boot ROM loads it from the slot)"
+raxmeta get $D/bootfs vmlinux.lz > /dev/null || die "bootfs has no vmlinux.lz"
+[ "$(head -c 4 $D/root)" = hsqs ] || die "root is not a SquashFS image"
+BS=$(wc -c < $D/bootfs); RS=$(wc -c < $D/root)
+VER=$(sed -n 's/^VERSION=//p' $D/CONTROL)
+
+say "image $VER: bootfs $BS bytes, root $RS bytes, stock cferam ok"
+say "running mtd$FW (seq $SEQ) -> writing backup mtd$BK with seq $(printf %03d $NEXT)"
+if [ -n "$DRY" ]; then
+	echo "dry run: would attach mtd$BK, remove its volumes (METADATA first), create"
+	echo "  10 filestruct_full.bin static $(( $(lebs $BS) + 1 )) LEBs, 1/2 METADATA(COPY) 1 LEB,"
+	echo "  0 rootfs $(( $(lebs $RS) + 1 )) LEBs, 3 rootfs_data (rest), write bootfs/root, verify, write METADATA last"
+	[ -n "$CONF" ] && echo "  settings: $CONF ($(wc -c < "$CONF") bytes) -> new rootfs_data/sysupgrade.tgz"
+	rm -rf $T
+	exit 0
+fi
+
+BD=$(ubidev_of $BK)
+if [ -z "$BD" ]; then
+	ubiattach -m $BK /dev/ubi_ctrl > /dev/null || die "cannot attach mtd$BK (not UBI?)"
+	BD=$(ubidev_of $BK)
+fi
+N=${BD#ubi}
+# 1. invalidate: METADATA first, then everything else
+for name in METADATA METADATACOPY; do
+	v=$(vol_of $BD $name); [ -n "$v" ] && { ubirmvol -n ${v##*_} /dev/$BD || die "rmvol $name"; }
+done
+for v in /sys/class/ubi/${BD}_*; do
+	[ -e "$v" ] && { ubirmvol -n ${v##*_} /dev/$BD || die "rmvol ${v##*/}"; }
+done
+# 2. new volumes (CFE's ids), data, read-back check
+ubimkvol -n 10 -N filestruct_full.bin -t static -s $(( ($(lebs $BS) + 1) * LEB )) /dev/$BD > /dev/null || die "mkvol bootfs"
+ubimkvol -n 1 -N METADATA -s $LEB /dev/$BD > /dev/null || die "mkvol METADATA"
+ubimkvol -n 2 -N METADATACOPY -s $LEB /dev/$BD > /dev/null || die "mkvol METADATACOPY"
+ubimkvol -n 0 -N rootfs -s $(( ($(lebs $RS) + 1) * LEB )) /dev/$BD > /dev/null || die "mkvol rootfs"
+ubimkvol -n 3 -N rootfs_data -m /dev/$BD > /dev/null || die "mkvol rootfs_data"
+ubiupdatevol /dev/${BD}_10 $D/bootfs || die "write bootfs"
+ubiupdatevol /dev/${BD}_0 $D/root || die "write root"
+[ "$(head -c $BS /dev/${BD}_10 | md5sum)" = "$(md5sum < $D/bootfs)" ] || die "bootfs read-back mismatch"
+[ "$(head -c $RS /dev/${BD}_0 | md5sum)" = "$(md5sum < $D/root)" ] || die "root read-back mismatch"
+# settings for the new slot's first boot (before the commit, so a failure leaves the slot invalid)
+if [ -n "$CONF" ]; then
+	mkdir -p $T/data && mount -t ubifs ${BD}_3 $T/data || die "cannot mount the new rootfs_data"
+	cp "$CONF" $T/data/sysupgrade.tgz && sync || { umount $T/data; die "cannot store settings"; }
+	umount $T/data || die "cannot unmount the new rootfs_data"
+	say "settings stored in the new slot ($(wc -c < "$CONF") bytes)"
+fi
+# 3. commit: METADATACOPY, then METADATA
+raxmeta make $NEXT > $T/meta
+ubiupdatevol /dev/${BD}_2 $T/meta && ubiupdatevol /dev/${BD}_1 $T/meta || die "write METADATA"
+for v in 2 1; do raxmeta show /dev/${BD}_$v > /dev/null || die "METADATA $v read-back"; done
+ubidetach -d $N /dev/ubi_ctrl
+rm -rf $T
+sync
+say "done: mtd$BK has seq $(printf %03d $NEXT); reboot to start it (the other slot keeps seq $SEQ)"

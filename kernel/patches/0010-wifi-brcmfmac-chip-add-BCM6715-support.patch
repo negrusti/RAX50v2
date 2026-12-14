@@ -1,0 +1,92 @@
+From dbdceaf1ca1400f0cbb3b67be8fbbef9904886f6 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:50 +0000
+Subject: [PATCH 10/16] wifi: brcmfmac: chip: add BCM6715 support
+
+The BCM6715 is the 4x4 802.11ax PCIe radio used with Broadcom BCA router
+SoCs; some parts identify as chip 43794. Its ARM CA7 core sees its RAM
+at address 0 and its backplane enumeration space starts at 0x28000000
+instead of 0x18000000. The vendor driver uses at most 5 MiB of the
+dongle RAM, which is above the 4 MiB BRCMF_CHIP_MAX_MEMSIZE, so raise
+that limit to 8 MiB.
+
+Add the chip and PCIe device IDs and these parameters.
+---
+ .../wireless/broadcom/brcm80211/brcmfmac/chip.c   | 15 ++++++++++++++-
+ .../broadcom/brcm80211/include/brcm_hw_ids.h      |  6 ++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+index 4adc0d0e4..d91fbbd57 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+@@ -91,7 +91,7 @@
+ #define BCM4329_CORE_ARM_BASE		0x18002000
+ 
+ /* Max possibly supported memory size (limited by IO mapped memory) */
+-#define BRCMF_CHIP_MAX_MEMSIZE		(4 * 1024 * 1024)
++#define BRCMF_CHIP_MAX_MEMSIZE		(8 * 1024 * 1024)
+ 
+ #define CORE_SB(base, field) \
+ 		(base + SBCONFIGOFF + offsetof(struct sbconfig, field))
+@@ -746,6 +746,9 @@ static u32 brcmf_chip_tcm_rambase(struct brcmf_chip_priv *ci)
+ 		return 0x352000;
+ 	case BRCM_CC_4387_CHIP_ID:
+ 		return 0x740000;
++	case BRCM_CC_6715_CHIP_ID:
++	case BRCM_CC_43794_CHIP_ID:
++		return 0;	/* CA7 + SYSMEM at 0 (dhd: dongle_ram_base 0) */
+ 	default:
+ 		brcmf_err("unknown chip: %s\n", ci->pub.name);
+ 		break;
+@@ -776,6 +779,11 @@ int brcmf_chip_get_raminfo(struct brcmf_chip *pub)
+ 						pub);
+ 			ci->pub.ramsize = brcmf_chip_sysmem_ramsize(mem_core);
+ 			ci->pub.rambase = brcmf_chip_tcm_rambase(ci);
++			/* dhd 17.10 fixes the BCM6715 dongle RAM at 5 MB */
++			if ((ci->pub.chip == BRCM_CC_6715_CHIP_ID ||
++			     ci->pub.chip == BRCM_CC_43794_CHIP_ID) &&
++			    ci->pub.ramsize > 0x500000)
++				ci->pub.ramsize = 0x500000;
+ 			if (ci->pub.rambase == INVALID_RAMBASE) {
+ 				brcmf_err("RAM base not provided with ARM CA7 core\n");
+ 				return -EINVAL;
+@@ -964,6 +972,11 @@ int brcmf_chip_dmp_erom_scan(struct brcmf_chip_priv *ci)
+ 
+ u32 brcmf_chip_enum_base(u16 devid)
+ {
++	/* BCM6715 family: backplane enumeration space at 0x28000000 */
++	if (devid == BRCM_PCIE_6715_DEVICE_ID ||
++	    (devid >= BRCM_PCIE_6715_D11AX_DEVICE_ID &&
++	     devid <= BRCM_PCIE_6715_5G_DEVICE_ID))
++		return 0x28000000;
+ 	return SI_ENUM_BASE_DEFAULT;
+ }
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+index df3b67ba4..6fe6b077c 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+@@ -58,6 +58,8 @@
+ #define BRCM_CC_4378_CHIP_ID		0x4378
+ #define BRCM_CC_4387_CHIP_ID		0x4387
+ #define CY_CC_4373_CHIP_ID		0x4373
++#define BRCM_CC_6715_CHIP_ID		0x6715
++#define BRCM_CC_43794_CHIP_ID		43794	/* BCM6715 raw chipcommon id */
+ #define CY_CC_43012_CHIP_ID		43012
+ #define CY_CC_43439_CHIP_ID		43439
+ 
+@@ -93,6 +95,10 @@
+ #define BRCM_PCIE_4366_DEVICE_ID	0x43c3
+ #define BRCM_PCIE_4366_2G_DEVICE_ID	0x43c4
+ #define BRCM_PCIE_4366_5G_DEVICE_ID	0x43c5
++#define BRCM_PCIE_6715_DEVICE_ID	0x6715
++#define BRCM_PCIE_6715_D11AX_DEVICE_ID	0x6001
++#define BRCM_PCIE_6715_2G_DEVICE_ID	0x6002
++#define BRCM_PCIE_6715_5G_DEVICE_ID	0x6003
+ #define BRCM_PCIE_4371_DEVICE_ID	0x440d
+ #define BRCM_PCIE_43596_DEVICE_ID	0x4415
+ #define BRCM_PCIE_43752_DEVICE_ID	0x449d
+-- 
+2.43.0
+

@@ -1,0 +1,9 @@
+# RAX50v2: LAN on 192.168.2.1 (the lab PC's wired network; 192.168.1.x is the home Wi-Fi)
+uci -q batch <<UCI
+set network.lan.ipaddr='192.168.2.1/24'
+set system.@system[0].hostname='RAX50v2'
+commit network
+commit system
+UCI
+# Wi-Fi country default (Panama): /etc/hotplug.d/ieee80211/20-rax-country
+exit 0

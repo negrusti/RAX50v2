@@ -1,0 +1,8 @@
+#!/bin/sh
+# RAX50v2: default Wi-Fi country Panama (PA), once, right after OpenWrt's Wi-Fi detection (10-wifi-detect)
+# has written /etc/config/wireless. A country changed later (LuCI: radio > Country Code) is kept.
+[ "$ACTION" = add ] || exit 0
+[ -e /etc/rax-country-default ] && exit 0
+uci -q get wireless.radio0 > /dev/null || exit 0
+[ -n "$(uci -q get wireless.radio0.country)" ] || { uci set wireless.radio0.country='PA'; uci commit wireless; }
+touch /etc/rax-country-default

@@ -1,0 +1,6 @@
+# build output and downloads (tools/build.sh)
+/build/
+*.chk
+*.ubi
+*.img
+__pycache__/

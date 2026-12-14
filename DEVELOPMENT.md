@@ -1,0 +1,66 @@
+# Developer notes
+
+## Kernel patch series
+
+`kernel/patches/` applies with `git am` on top of mainline commit `kernel/BASE`.
+It is laid out the way it would be sent upstream: one logical change per
+patch, each one building on its own.
+
+| # | Patch | Area |
+|---|---|---|
+| 1–2 | `ARM: bcmbca:` kernel link address, `brcm,bca-smp` enable method | boot, SMP |
+| 3 | `net: ethernet: broadcom: add BCMBCA SYSTEMPORT driver` | Ethernet conduit of the switch |
+| 4 | `net: bcmbca_sysport: factor out TX descriptor submission` | preparation for 5 |
+| 5 | `net: bcmbca_sysport: offload netfilter flowtables to the SPE` | `CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD` |
+| 6 | `net: dsa: bcm_sf2: support the BCM63178 switch` | switch |
+| 7 | `phy: broadcom: brcm-usb:` BCM63178 init | USB |
+| 8 | `PCI: brcmstb: add BCM63178 support` | PCIe |
+| 9 | `ARM: dts: broadcom: add Netgear RAX50v2` | board |
+| 10 | `wifi: brcmfmac: chip:` BCM6715 IDs and RAM layout | 5 GHz |
+| 11 | `wifi: brcmfmac: msgbuf:` BCA compact work items | 5 GHz |
+| 12 | `wifi: brcmfmac: bca:` firmware events above 127 | 5 GHz |
+| 13 | `wifi: brcmfmac:` v1 scan parameters on the BCM6715 | 5 GHz |
+| 14 | `wifi: brcmfmac: cfg80211:` AP, AP+STA, HE, regulatory | 5 GHz |
+| 15 | `wifi: brcmfmac:` apsta and mbss at preinit | 5 GHz AP next to STA |
+| 16 | `wifi: brcmfmac: pcie:` BCM6715 PCIe IPC; enables the device | 5 GHz |
+
+The wireless patches are ordered so that the device IDs come last: until
+patch 16 the new code is present but no BCM6715 binds.
+
+### How the series is checked
+
+* Each brcmfmac patch (10–16) builds on its own with `-Werror`
+  (out-of-tree `make M=` against the RAX50v2 config). The SYSTEMPORT
+  patches 3–5 build with `-Werror`, patch 5 with the offload both off (no
+  `spe_ft` symbols) and on.
+* The device tree builds with `dtc`.
+* `scripts/checkpatch.pl --strict` is clean except for the items below.
+* The code is what ran on the router (5 GHz STA+AP on test26, SPE trial
+  on kernel #35), with these differences, which are compile-checked only:
+  bring-up diagnostics removed or moved to `brcmf_dbg()`, the SPE research
+  `spe_test` sysfs attribute dropped, and comments and style tidied. The
+  next image built from this series is the hardware check for them.
+
+### Open items before upstream submission
+
+* `Signed-off-by:` lines are missing. Add them when sending
+  (`git rebase --signoff` or `git format-patch --signoff`).
+* Device tree bindings: `brcm,bca-smp`, `brcm,bcm63178-systemport`,
+  `brcm,bcm63178-wlan`, the switch, USB and PCIe compatibles, and
+  `netgear,rax50v2` need YAML binding patches. MAINTAINERS entries are
+  missing for the new files (checkpatch `FILE_PATH_CHANGES`).
+* checkpatch notes left as they are: `udelay()` in atomic or early code
+  (`USLEEP_RANGE`), `extern` for the SMP trampoline symbols, `(1 << n)`
+  in `bcm_sf2_regs.h` to match the surrounding defines, and the
+  flowtable's `last_used != jiffies` check (an equality test, not an
+  ordering).
+* Patch 14 is still large. It could be split further into AP start,
+  station info, HE capabilities and regulatory.
+* The 2.4 GHz radio (wlshim on the closed wl core) is not part of the
+  series and cannot go upstream in its current form.
+
+## Test procedures
+
+The SPE flowtable offload was validated with the trial in the working
+notes (T1–T4 function, P1–P5 performance). Bringing those tests into this
+repository is still to do.

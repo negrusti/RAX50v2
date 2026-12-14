@@ -1,0 +1,123 @@
+From b5ce3930f2542a4ed26200bc81abe6419cc72134 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:49 +0000
+Subject: [PATCH 08/16] PCI: brcmstb: add BCM63178 support
+
+Support the PCIe root complex of BCM63178, which connects the 5 GHz
+radio on boards such as the Netgear RAX50v2: inbound UBUS window setup,
+and unmasking of the legacy INTx interrupts in the BCA interrupt block.
+---
+ drivers/pci/controller/pcie-brcmstb.c | 48 ++++++++++++++++++++++++---
+ 1 file changed, 44 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-brcmstb.c b/drivers/pci/controller/pcie-brcmstb.c
+index 1c142f52f..b5074e5d1 100644
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -300,6 +300,12 @@ struct inbound_win {
+ #define CFG_QUIRK_EARLY_PERST_ASSERT		BIT(5)
+ /* PCIe SW PERST behavior only works up to a specific HW version */
+ #define CFG_QUIRK_PERST_PCIE_REV_CUTOFF		BIT(6)
++/*
++ * BCA UBUS SoCs (BCM63178/6750): inbound DMA only reaches DRAM through
++ * RC_BAR1 with its UBUS_BAR1 remap enabled (as programmed by Broadcom's
++ * bcm_pcie_hcd); the STB-style RC_BAR2 window does not work there.
++ */
++#define CFG_QUIRK_UBUS_INBOUND			BIT(7)
+ 
+ /* FLAGS */
+ #define BFLAG(pcie, flag)	((pcie)->cfg->flags & CFG_FLG_ ## flag)
+@@ -978,7 +984,7 @@ static int brcm_pcie_get_inbound_wins(struct brcm_pcie *pcie,
+ 	 * security considerations, and is not implemented in our modern
+ 	 * SoCs.
+ 	 */
+-	if (pcie->cfg->soc_base != BCM7712)
++	if (pcie->cfg->soc_base != BCM7712 && !BQUIRK(pcie, UBUS_INBOUND))
+ 		add_inbound_win(b++, &n, 0, 0, 0);
+ 
+ 	resource_list_for_each_entry(entry, &bridge->dma_ranges) {
+@@ -995,7 +1001,7 @@ static int brcm_pcie_get_inbound_wins(struct brcm_pcie *pcie,
+ 		 * That being said, each BARs size must still be a power of
+ 		 * two.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712)
++		if (pcie->cfg->soc_base == BCM7712 || BQUIRK(pcie, UBUS_INBOUND))
+ 			add_inbound_win(b++, &n, size, cpu_start, pcie_start);
+ 
+ 		if (n > pcie->cfg->num_inbound_wins)
+@@ -1012,7 +1018,7 @@ static int brcm_pcie_get_inbound_wins(struct brcm_pcie *pcie,
+ 	 * that enables multiple memory controllers.  As such, it can return
+ 	 * now w/o doing special configuration.
+ 	 */
+-	if (pcie->cfg->soc_base == BCM7712)
++	if (pcie->cfg->soc_base == BCM7712 || BQUIRK(pcie, UBUS_INBOUND))
+ 		return n;
+ 
+ 	ret = of_property_read_variable_u64_array(pcie->np, "brcm,scb-sizes", pcie->memc_size, 1,
+@@ -1135,7 +1141,8 @@ static void set_inbound_win_registers(struct brcm_pcie *pcie,
+ 		 * 7712:
+ 		 *     All of their BARs need to be set.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (pcie->cfg->soc_base == BCM7712 ||
++		    BQUIRK(pcie, UBUS_INBOUND)) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;
+@@ -1220,6 +1227,24 @@ static int brcm_pcie_setup(struct brcm_pcie *pcie)
+ 
+ 	set_inbound_win_registers(pcie, inbound_wins, num_inbound_wins);
+ 
++	/* bcm_pcie_hcd sets this for HW rev >= 3.20 (bit purpose unknown) */
++	if (BQUIRK(pcie, UBUS_INBOUND) &&
++	    readl(base + PCIE_MISC_REVISION) >= BRCM_PCIE_HW_REV_3_20) {
++		tmp = readl(base + 0x40a4);
++		writel(tmp | BIT(14), base + 0x40a4);
++	}
++
++	if (BQUIRK(pcie, UBUS_INBOUND)) {
++		/*
++		 * BCA: legacy INTx reaches the GIC only once it is unmasked in
++		 * the CPU INTR1 block and in the INTx bits of the 0x9400
++		 * interrupt block (stock bcm963xx_pcie_probe). Bit 7 of 0x9400
++		 * stays masked: it is level-stuck and storms the shared line.
++		 */
++		writel(0xffff, base + 0x9114);	/* CPU_INTR1 mask clear */
++		writel(0x1e, base + 0x940c);	/* INTA..INTD mask clear */
++	}
++
+ 	if (!brcm_pcie_rc_mode(pcie)) {
+ 		dev_err(pcie->dev, "PCIe RC controller misconfigured as Endpoint\n");
+ 		return -EINVAL;
+@@ -1992,6 +2017,20 @@ static const struct pcie_cfg_data bcm4908_cfg = {
+ 	.quirks		= CFG_QUIRK_PERST_PCIE_REV_CUTOFF,
+ };
+ 
++/*
++ * BCM63178/BCM6750 (BCA, UBUS-attached, HW rev 3.23): generic register map
++ * (EXT_CFG 0x9000/0x8000, HARD_DEBUG 0x4204, SW_INIT 0x9210), but PERST# is
++ * PCIE_MISC_PCIE_CTRL.PCIE_PERSTB as on 7278 (verified on RAX50v2 hardware).
++ */
++static const struct pcie_cfg_data bcm63178_cfg = {
++	.offsets	= pcie_offsets,
++	.soc_base	= GENERIC,
++	.perst_set	= brcm_pcie_perst_set_7278,
++	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_generic,
++	.num_inbound_wins = 3,
++	.quirks		= CFG_QUIRK_EARLY_PERST_ASSERT | CFG_QUIRK_UBUS_INBOUND,
++};
++
+ static const struct pcie_cfg_data bcm7278_cfg = {
+ 	.offsets	= pcie_offsets_bcm7278,
+ 	.soc_base	= BCM7278,
+@@ -2044,6 +2083,7 @@ static const struct of_device_id brcm_pcie_match[] = {
+ 	{ .compatible = "brcm,bcm2711-pcie", .data = &bcm2711_cfg },
+ 	{ .compatible = "brcm,bcm2712-pcie", .data = &bcm2712_cfg },
+ 	{ .compatible = "brcm,bcm4908-pcie", .data = &bcm4908_cfg },
++	{ .compatible = "brcm,bcm63178-pcie", .data = &bcm63178_cfg },
+ 	{ .compatible = "brcm,bcm7211-pcie", .data = &generic_cfg },
+ 	{ .compatible = "brcm,bcm7216-pcie", .data = &bcm7216_cfg },
+ 	{ .compatible = "brcm,bcm7278-pcie", .data = &bcm7278_cfg },
+-- 
+2.43.0
+

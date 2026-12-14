@@ -1,0 +1,76 @@
+#!/bin/sh
+# RAX50v2 Wi-Fi: station uplink + access point on the BCM6715 (5 GHz), the combination tested on
+# the mainline driver (station on the primary interface, AP as a secondary interface, same channel).
+# Run it yourself on the router: it asks for the network names and passphrases and stores them only
+# in /etc/config/wireless (kept across sysupgrade with "keep settings"). Nothing is printed back.
+#   rax-wifi-setup            interactive
+# Capabilities: HE (802.11ax) at 80 MHz on the uplink's channel; OpenWrt then takes every HT/VHT/HE
+# capability the driver advertises (LDPC, STBC, short GI, beamforming, A-MSDU/A-MPDU lengths).
+# 160 MHz is left out: the AP must share the station's channel and width, and
+# DFS (needed for 160 MHz on 5 GHz) is untested on this driver.
+set -e
+. /lib/functions.sh
+
+radio=
+for s in $(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+	[ "$(uci -q get wireless.$s.band)" = 5g ] && { radio=$s; break; }
+done
+[ -n "$radio" ] || { wifi config >/dev/null 2>&1; radio=$(uci -q show wireless | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p" | head -1); }
+[ -n "$radio" ] || { echo "no Wi-Fi radio found (is brcmfmac loaded?)"; exit 1; }
+
+ask() { printf '%s' "$1"; read -r REPLY; }
+asksecret() {
+	while :; do
+		printf '%s' "$1"; stty -echo 2>/dev/null; read -r a; stty echo 2>/dev/null; echo
+		printf 'again: '; stty -echo 2>/dev/null; read -r b; stty echo 2>/dev/null; echo
+		[ "$a" = "$b" ] && [ ${#a} -ge 8 ] && [ ${#a} -le 63 ] && { REPLY=$a; return; }
+		echo "passphrases differ or are not 8..63 characters, try again"
+	done
+}
+
+STA_SSID=; while [ -z "$STA_SSID" ]; do ask "Uplink network name (SSID): "; STA_SSID=$REPLY; done
+asksecret "Uplink passphrase: "; STA_KEY=$REPLY
+ask "Access point name (SSID) [RAX50v2]: "; AP_SSID=${REPLY:-RAX50v2}
+asksecret "Access point passphrase: "; AP_KEY=$REPLY
+ask "Channel of the uplink (5 GHz, see its settings or a scan) [36]: "; CHAN=${REPLY:-36}
+ask "Country (ISO 3166 code, regulatory domain) [PA]: "; COUNTRY=${REPLY:-PA}
+
+uci -q batch <<UCI
+set wireless.$radio.band='5g'
+set wireless.$radio.channel='$CHAN'
+set wireless.$radio.htmode='HE80'
+set wireless.$radio.cell_density='0'
+set wireless.$radio.country='$COUNTRY'
+delete wireless.$radio.disabled
+delete wireless.default_$radio
+delete wireless.uplink
+delete wireless.ap
+set wireless.uplink=wifi-iface
+set wireless.uplink.device='$radio'
+set wireless.uplink.mode='sta'
+set wireless.uplink.network='wwan'
+set wireless.uplink.encryption='psk2'
+set wireless.ap=wifi-iface
+set wireless.ap.device='$radio'
+set wireless.ap.mode='ap'
+set wireless.ap.network='lan'
+set wireless.ap.encryption='psk2+ccmp'
+set network.wwan=interface
+set network.wwan.proto='dhcp'
+set network.wwan.peerdns='1'
+UCI
+# values with arbitrary characters: set one by one (not through the batch text)
+uci set wireless.uplink.ssid="$STA_SSID"
+uci set wireless.uplink.key="$STA_KEY"
+uci set wireless.ap.ssid="$AP_SSID"
+uci set wireless.ap.key="$AP_KEY"
+STA_KEY=; AP_KEY=
+# uplink in the wan firewall zone (masquerading), next to the wired wan port
+z=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -1)
+[ -n "$z" ] && { uci -q del_list firewall.$z.network='wwan' || true; uci add_list firewall.$z.network='wwan'; }
+uci commit wireless; uci commit network; uci commit firewall
+/etc/init.d/network reload
+/etc/init.d/firewall reload
+wifi reload
+echo "done: station '$STA_SSID' on wwan, AP '$AP_SSID' on lan, channel $CHAN HE80, country $COUNTRY"
+echo "check: iwinfo; ubus call network.interface.wwan status | grep '\"address\"'"

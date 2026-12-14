@@ -1,0 +1,116 @@
+From 2a29348a63f9e0de9eb32cbb7a558a2ff5f7723e Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:48 +0000
+Subject: [PATCH 07/16] phy: broadcom: brcm-usb: match the BCA SDK init on
+ BCM63178
+
+Follow the Broadcom BCA reference initialisation for the USB PHY on
+BCM63178, so that USB 2.0 and USB 3.0 devices enumerate.
+---
+ drivers/phy/broadcom/phy-brcm-usb-init.c | 56 +++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/phy/broadcom/phy-brcm-usb-init.c b/drivers/phy/broadcom/phy-brcm-usb-init.c
+index da2307887..debb129cd 100644
+--- a/drivers/phy/broadcom/phy-brcm-usb-init.c
++++ b/drivers/phy/broadcom/phy-brcm-usb-init.c
+@@ -11,10 +11,31 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/moduleparam.h>
+ 
+ #include <linux/soc/brcmstb/brcmstb.h>
+ #include "phy-brcm-usb-init.h"
+ 
++/*
++ * BCA (BCM4908 / BCM63178) knobs. The Broadcom SDK (bcm_usb.ko) never
++ * touches UTMI_CTL_1 or PLL_CTL and never resets the USB2 PLL; it pulses
++ * the EHCI/OHCI core resets in USB_PM after programming the PHY. The
++ * defaults below follow the SDK. Writable at runtime: rebinding all host
++ * controllers re-runs init_common with the new values.
++ */
++static bool bca_keep_fsm = true;
++module_param(bca_keep_fsm, bool, 0644);
++MODULE_PARM_DESC(bca_keep_fsm, "BCA: leave UTMI_CTL_1 POWER_UP_FSM_EN alone (SDK)");
++static bool bca_pll_reset;
++module_param(bca_pll_reset, bool, 0644);
++MODULE_PARM_DESC(bca_pll_reset, "BCA: pulse USB2 PLL_RESETB in init (mainline)");
++static bool bca_pll_suspend_en;
++module_param(bca_pll_suspend_en, bool, 0644);
++MODULE_PARM_DESC(bca_pll_suspend_en, "BCA: set PLL_CTL bit 27 PLL_SUSPEND_EN (mainline)");
++static bool bca_hc_reset = true;
++module_param(bca_hc_reset, bool, 0644);
++MODULE_PARM_DESC(bca_hc_reset, "BCA: pulse USB_PM USB20_HC_RESETB[21:20] after PHY init (SDK)");
++
+ #define PHY_PORTS 2
+ #define PHY_PORT_SELECT_0 0
+ #define PHY_PORT_SELECT_1 0x1000
+@@ -497,12 +518,20 @@ static void brcmusb_usb_mdio_write(void __iomem *ctrl_base, u32 reg,
+ 	usleep_range(10, 20);
+ }
+ 
+-static void brcmusb_usb_phy_ldo_fix(void __iomem *ctrl_base)
++static void brcmusb_usb_phy_ldo_fix(void __iomem *ctrl_base, bool bca)
+ {
++	pr_info("brcm-usb-init: bca=%d keep_fsm=%d pll_reset=%d pll_suspend_en=%d hc_reset=%d\n",
++		bca, bca_keep_fsm, bca_pll_reset, bca_pll_suspend_en,
++		bca_hc_reset);
+ 	/* first disable FSM but also leave it that way */
+ 	/* to allow normal suspend/resume */
+-	USB_CTRL_UNSET(ctrl_base, UTMI_CTL_1, POWER_UP_FSM_EN);
+-	USB_CTRL_UNSET(ctrl_base, UTMI_CTL_1, POWER_UP_FSM_EN_P1);
++	if (!bca || !bca_keep_fsm) {
++		USB_CTRL_UNSET(ctrl_base, UTMI_CTL_1, POWER_UP_FSM_EN);
++		USB_CTRL_UNSET(ctrl_base, UTMI_CTL_1, POWER_UP_FSM_EN_P1);
++	}
++
++	if (bca && !bca_pll_reset)
++		return;
+ 
+ 	/* reset USB 2.0 PLL */
+ 	USB_CTRL_UNSET(ctrl_base, PLL_CTL, PLL_RESETB);
+@@ -874,14 +903,16 @@ static void usb_init_common(struct brcm_usb_init_params *params)
+ 		USB_CTRL_SET_FAMILY(params, SETUP, SS_EHCI64BIT_EN);
+ 
+ 	/* Block auto PLL suspend by USB2 PHY (Sasi) */
+-	USB_CTRL_SET(ctrl, PLL_CTL, PLL_SUSPEND_EN);
++	if (params->selected_family != BRCM_FAMILY_4908 || bca_pll_suspend_en)
++		USB_CTRL_SET(ctrl, PLL_CTL, PLL_SUSPEND_EN);
+ 
+ 	reg = brcm_usb_readl(USB_CTRL_REG(ctrl, SETUP));
+ 	if (params->selected_family == BRCM_FAMILY_7364A0)
+ 		/* Suppress overcurrent indication from USB30 ports for A0 */
+ 		reg |= USB_CTRL_MASK_FAMILY(params, SETUP, OC3_DISABLE);
+ 
+-	brcmusb_usb_phy_ldo_fix(ctrl);
++	brcmusb_usb_phy_ldo_fix(ctrl,
++				params->selected_family == BRCM_FAMILY_4908);
+ 	brcmusb_usb2_eye_fix(ctrl);
+ 
+ 	/*
+@@ -896,6 +927,21 @@ static void usb_init_common(struct brcm_usb_init_params *params)
+ 
+ 	brcmusb_memc_fix(params);
+ 
++	/*
++	 * BCA SDK: pulse the EHCI/OHCI core resets once the PHY is set up.
++	 * init_common runs from the first phy_init (EHCI probe), before any
++	 * host controller is started, so nothing is live yet.
++	 */
++	if (params->selected_family == BRCM_FAMILY_4908 && bca_hc_reset) {
++		reg = brcm_usb_readl(USB_CTRL_REG(ctrl, USB_PM));
++		brcm_usb_writel(reg & ~USB_CTRL_USB_PM_USB20_HC_RESETB_VAR_MASK,
++				USB_CTRL_REG(ctrl, USB_PM));
++		udelay(10);
++		brcm_usb_writel(reg | USB_CTRL_USB_PM_USB20_HC_RESETB_VAR_MASK,
++				USB_CTRL_REG(ctrl, USB_PM));
++		usleep_range(1000, 2000);
++	}
++
+ 	/* Workaround for false positive OC for 7439b2 in DRD/Device mode */
+ 	if ((params->family_id == 0x74390012) &&
+ 	    (params->supported_port_modes != USB_CTLR_MODE_HOST)) {
+-- 
+2.43.0
+

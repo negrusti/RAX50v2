@@ -1,0 +1,45 @@
+From 8c4669a127ed04ad9d9c7217b4e696fbe5110c11 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:52 +0000
+Subject: [PATCH 15/16] wifi: brcmfmac: enable apsta and mbss on the BCM6715
+
+The BCM6715 BCA firmware starts with apsta and mbss off, and an access
+point interface next to the station interface then fails to start. Turn
+both on during the firmware preinit, as the vendor driver does.
+---
+ .../wireless/broadcom/brcm80211/brcmfmac/common.c    | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+index b6027d83e..d97b513ee 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -10,6 +10,7 @@
+ #include <linux/firmware.h>
+ #include <brcmu_wifi.h>
+ #include <brcmu_utils.h>
++#include <brcm_hw_ids.h>
+ #include "core.h"
+ #include "bus.h"
+ #include "debug.h"
+@@ -402,6 +403,17 @@ int brcmf_c_preinit_dcmds(struct brcmf_if *ifp)
+ 		brcmf_dbg(INFO, "CLM version = %s\n", clmver);
+ 	}
+ 
++	if (ifp->drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA &&
++	    ifp->drvr->bus_if->chip == BRCM_CC_6715_CHIP_ID) {
++		err = brcmf_fil_iovar_int_set(ifp, "apsta", 1);
++		if (err)
++			brcmf_info("BCM6715 apsta setup failed (%d)\n", err);
++		ifp->fwil_fwerr = true;
++		err = brcmf_fil_iovar_int_set(ifp, "mbss", 1);
++		ifp->fwil_fwerr = false;
++		brcmf_info("BCM6715 preinit mbss result %d\n", err);
++	}
++
+ 	/* set mpc */
+ 	err = brcmf_fil_iovar_int_set(ifp, "mpc", 1);
+ 	if (err) {
+-- 
+2.43.0
+

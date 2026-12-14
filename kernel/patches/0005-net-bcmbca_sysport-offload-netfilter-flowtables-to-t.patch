@@ -1,0 +1,1288 @@
+From cff74ec8da29937b0932f4459ef7830c705d480e Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:47 +0000
+Subject: [PATCH 05/16] net: bcmbca_sysport: offload netfilter flowtables to
+ the SPE
+
+The BCM63178 SYSTEMPORT has a packet engine (SPE) that can rewrite a
+frame on transmit according to a per-descriptor command list, but no
+hardware RX flow classifier. Use it to implement flowtable hardware
+offload (ndo_setup_tc with TC_SETUP_FT) for IPv4 TCP and UDP flows
+between DSA user ports of the switch behind this conduit.
+
+Offloaded flows are matched in the RX NAPI poll on the 5-tuple key that
+RXCHK writes into the receive status block. A matching RX buffer is sent
+back on TDMA ring 0 without a copy, with a command list that rewrites
+the MAC addresses, the Broadcom tag, TTL, the NAT fields and the
+checksums. Such packets bypass GRO, DSA, netfilter and qdiscs, as any
+offloaded flow does. Everything else is refused with -EOPNOTSUPP and
+stays in the software flowtable.
+
+RXCHK only produces the L3 key for frames addressed to a host MAC
+address in its MAC lookup table, which is enabled but empty after
+reset. The egress source MAC address of each offloaded flow is added to
+the table with a reference count.
+
+A flowtable with the offload flag can only be bound when every device
+in it supports offload. Router setups commonly put wireless interfaces
+in the same flowtable, so register an indirect block callback that
+accepts such devices and refuses each of their rules. Flows between
+switch ports are then offloaded and the rest stays on the software path.
+
+Per-flow state and counters are readable in the spe_ft sysfs attribute.
+Offload of new flows can be turned off with
+"ethtool -K <conduit> hw-tc-offload off".
+---
+ drivers/net/ethernet/broadcom/Kconfig         |  15 +
+ .../net/ethernet/broadcom/bcmbca_sysport.c    |  54 +-
+ .../net/ethernet/broadcom/bcmbca_sysport_ft.h | 865 ++++++++++++++++++
+ .../ethernet/broadcom/bcmbca_sysport_ft_enc.h | 137 +++
+ .../ethernet/broadcom/bcmbca_sysport_mlt.h    |  59 ++
+ 5 files changed, 1128 insertions(+), 2 deletions(-)
+ create mode 100644 drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h
+ create mode 100644 drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h
+ create mode 100644 drivers/net/ethernet/broadcom/bcmbca_sysport_mlt.h
+
+diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
+index 6cd1a6dfb..aa9b120e7 100644
+--- a/drivers/net/ethernet/broadcom/Kconfig
++++ b/drivers/net/ethernet/broadcom/Kconfig
+@@ -65,6 +65,21 @@ config BCMBCA_SYSPORT
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called bcmbca_sysport.
+ 
++config BCMBCA_SYSPORT_FLOW_OFFLOAD
++	bool "Flowtable offload through the BCM63178 SYSTEMPORT packet engine"
++	depends on BCMBCA_SYSPORT
++	depends on NET_DSA=y || NET_DSA=BCMBCA_SYSPORT
++	help
++	  Offload IPv4 TCP and UDP flows of nftables flowtables with the
++	  offload flag between DSA user ports behind a BCM63178 SYSTEMPORT.
++	  Matching packets are forwarded from the RX poll without a copy,
++	  and the SYSTEMPORT packet engine (SPE) rewrites the MAC addresses,
++	  the Broadcom tag, TTL, the NAT fields and the checksums on
++	  transmit. Packets of offloaded flows bypass netfilter and qdiscs.
++	  Flows that involve other devices stay in the software flowtable.
++
++	  If unsure, say N.
++
+ config BCM4908_ENET
+ 	tristate "Broadcom BCM4908 internal mac support"
+ 	depends on ARCH_BCMBCA || COMPILE_TEST
+diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport.c b/drivers/net/ethernet/broadcom/bcmbca_sysport.c
+index cae09453f..c5150c3e4 100644
+--- a/drivers/net/ethernet/broadcom/bcmbca_sysport.c
++++ b/drivers/net/ethernet/broadcom/bcmbca_sysport.c
+@@ -125,8 +125,19 @@
+ #define TDMA_CSB_ADDR_LO		0x48ec
+ #define TDMA_CSB_ADDR_HI		0x48f0
+ 
+-/* TX descriptor word 3, high half: SPE list index (none for normal TX) */
+-#define SPE_LIST_BYPASS			0xffff
++/* BCM63178 SPE. The list index is the high half of TX descriptor word 3. */
++#define SPE_CONTROL			0x6000
++#define  SPE_EN				BIT(0)
++#define SPE_CACHE_VALID			0x604c
++#define SPE_CACHE_CMD			0x6050
++#define  SPE_CACHE_BUSY			BIT(18)
++#define SPE_LIST_LO			0x6054
++#define SPE_LIST_HI			0x6058
++#define SPE_CACHE_MISS			0x6060
++#define SPE_CACHE_HIT			0x6064
++#define SPE_LIST_SIZE			128
++#define SPE_LIST_BYPASS			0xffff	/* descriptor uses no SPE list */
++#define SPE_TIMEOUT_US			3000
+ 
+ /* GIB, link to the switch IMP port (BCM63178) */
+ #define GIB_CONTROL			0x8000
+@@ -279,6 +290,9 @@ struct bcmbca_sysport {
+ 	u16 tx_prod ____cacheline_aligned_in_smp;
+ 	struct u64_stats_sync tx_drop_stats_sync;
+ 	u64 tx_dropped;
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	struct spe_ft __rcu *spe_ft;
++#endif
+ 
+ 	/* TX NAPI */
+ 	struct napi_struct tx_napi ____cacheline_aligned_in_smp;
+@@ -388,6 +402,10 @@ static void sysport_rx_post(struct bcmbca_sysport *priv, unsigned int idx,
+ 	priv->rx_ring[idx].status = 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++#include "bcmbca_sysport_ft.h"
++#endif
++
+ static int sysport_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct bcmbca_sysport *priv = container_of(napi, struct bcmbca_sysport, rx_napi);
+@@ -449,6 +467,13 @@ static int sysport_rx_poll(struct napi_struct *napi, int budget)
+ 			goto next;
+ 		}
+ 		len -= RSB_LEN + fcs;
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++		if (spe_ft_rx(priv, buf, len)) {
++			pkts++;
++			bytes += len;
++			goto next;
++		}
++#endif
+ 
+ 		skb = napi_build_skb(buf, RX_BUF_ALLOC);
+ 		if (!skb) {
+@@ -1017,6 +1042,9 @@ static int sysport_open(struct net_device *ndev)
+ 
+ 	phylink_start(priv->phylink);
+ 	sysport_set_rx_mode(ndev);
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	spe_ft_open(priv);
++#endif
+ 	netif_start_queue(ndev);
+ 	return 0;
+ 
+@@ -1036,6 +1064,9 @@ static int sysport_stop(struct net_device *ndev)
+ 	struct bcmbca_sysport *priv = netdev_priv(ndev);
+ 
+ 	netif_stop_queue(ndev);
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	spe_ft_stop(priv);
++#endif
+ 	phylink_stop(priv->phylink);
+ 	phylink_disconnect_phy(priv->phylink);
+ 
+@@ -1140,6 +1171,9 @@ static const struct net_device_ops sysport_netdev_ops = {
+ 	.ndo_get_stats64	= sysport_get_stats64,
+ 	.ndo_validate_addr	= eth_validate_addr,
+ 	.ndo_eth_ioctl		= sysport_ioctl,
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	.ndo_setup_tc		= sysport_setup_tc,
++#endif
+ };
+ 
+ static int sysport_get_link_ksettings(struct net_device *ndev,
+@@ -1232,6 +1266,13 @@ static int bcmbca_sysport_probe(struct platform_device *pdev)
+ 	ndev->netdev_ops = &sysport_netdev_ops;
+ 	ndev->ethtool_ops = &sysport_ethtool_ops;
+ 	ndev->max_mtu = SYSPORT_MAX_MTU;
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	/* flowtable offload; "ethtool -K eth0 hw-tc-offload off" refuses new flows */
++	if (of_device_is_compatible(dev->of_node, "brcm,bcm63178-systemport")) {
++		ndev->hw_features |= NETIF_F_HW_TC;
++		ndev->features |= NETIF_F_HW_TC;
++	}
++#endif
+ 	netif_napi_add_weight(ndev, &priv->rx_napi, sysport_rx_poll, NAPI_WEIGHT);
+ 	netif_napi_add_tx(ndev, &priv->tx_napi, sysport_tx_poll);
+ 
+@@ -1240,6 +1281,9 @@ static int bcmbca_sysport_probe(struct platform_device *pdev)
+ 		phylink_destroy(priv->phylink);
+ 		return ret;
+ 	}
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	spe_ft_probe(priv);
++#endif
+ 
+ 	netdev_info(ndev, "BCMBCA SYSTEMPORT rev %u at %pa, irq %d/%d\n",
+ 		    sysport_readl(priv, TOPCTRL_REV_CNTL) & REV_MASK,
+@@ -1252,6 +1296,9 @@ static void bcmbca_sysport_remove(struct platform_device *pdev)
+ 	struct net_device *ndev = platform_get_drvdata(pdev);
+ 	struct bcmbca_sysport *priv = netdev_priv(ndev);
+ 
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++	spe_ft_remove(priv);
++#endif
+ 	unregister_netdev(ndev);
+ 	phylink_destroy(priv->phylink);
+ }
+@@ -1301,6 +1348,9 @@ static struct platform_driver bcmbca_sysport_driver = {
+ 	.remove	= bcmbca_sysport_remove,
+ 	.shutdown = bcmbca_sysport_shutdown,
+ 	.driver	= {
++#if IS_ENABLED(CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD)
++		.dev_groups	= sysport_spe_groups,
++#endif
+ 		.name		= "bcmbca-sysport",
+ 		.of_match_table	= bcmbca_sysport_of_match,
+ 	},
+diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h
+new file mode 100644
+index 000000000..d898dfcac
+--- /dev/null
++++ b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h
+@@ -0,0 +1,865 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Netfilter flowtable hardware offload for the BCM63178 SYSTEMPORT, built
++ * with CONFIG_BCMBCA_SYSPORT_FLOW_OFFLOAD and included by bcmbca_sysport.c.
++ *
++ * The BCM63178 has no hardware RX flow classifier. Offloaded flows are
++ * matched in the RX NAPI poll on the 5-tuple key that RXCHK writes into the
++ * receive status block (RSB), and the RX buffer is sent back zero-copy on
++ * TDMA ring 0 with an SPE command list. The SPE rewrites the MAC addresses,
++ * the Broadcom tag, TTL, the NAT fields and the checksums. Such packets
++ * bypass GRO, DSA, netfilter and qdiscs, as any offloaded flow does.
++ *
++ * Scope: IPv4 TCP/UDP between DSA user ports of this conduit with the
++ * Broadcom tag, without VLAN, PPPoE or tunnels. Everything else is refused
++ * with -EOPNOTSUPP and stays in the software flowtable.
++ *
++ * Hardware notes:
++ * - The RSB tuple is only valid with RXCHK_CONTROL bit 3 (Broadcom tag
++ *   parsing) set, so starting the engine sets it.
++ * - RXCHK produces the L3 5-tuple only for frames addressed to a host MAC in
++ *   its MAC lookup table (see bcmbca_sysport_mlt.h). The egress source MAC of
++ *   each flow, which is the router MAC the reverse direction is addressed to,
++ *   is entered there with a reference count.
++ * - The flow is looked up with a software hash of the tuple; the hardware
++ *   tuple hash is not used.
++ */
++#include <linux/hashtable.h>
++#include <linux/ip.h>
++#include <linux/rculist.h>
++#include <net/dsa.h>
++#include <net/flow_offload.h>
++
++#define SPE_FT_SLOTS		1024		/* 128 KiB of lists, one per direction */
++#define SPE_FT_PUNT14		0x3b	/* RST/SYN/FIN, frag, TTL expired, options, version */
++#define RXCHK_PARSE_BRCM_TAG	BIT(3)
++
++#include "bcmbca_sysport_ft_enc.h"
++#include "bcmbca_sysport_mlt.h"
++
++#define SPE_FT_MACS		8
++
++/* ---- kernel integration ---- */
++
++struct spe_ft_flow {
++	struct hlist_node node;		/* bucket chain (RCU) */
++	struct hlist_node cnode;	/* cookie hash (mutex) */
++	struct list_head retire;
++	struct rcu_head rcu;
++	struct spe_ft *ft;
++	unsigned long cookie;
++	u32 key[4], mask0;
++	u16 slot, mtu, retire_prod;
++	u8 mac_idx;			/* ft->macs[] entry for this flow's egress SA */
++	struct u64_stats_sync syncp;
++	u64_stats_t packets, bytes;
++	unsigned long last_used;
++	u64 rep_packets, rep_bytes;	/* already reported */
++};
++
++struct spe_ft {
++	struct hlist_head buckets[SPE_FT_BUCKETS];
++	DECLARE_HASHTABLE(cookies, 10);
++	struct bcmbca_sysport *priv;
++	void *lists;
++	dma_addr_t lists_dma;
++	DECLARE_BITMAP(used, SPE_FT_SLOTS);
++	spinlock_t retire_lock;	/* protects the retire list */
++	struct list_head retired;
++	unsigned int nflows;
++	bool hw_on;
++	u32 rxchk_saved;
++	struct {
++		u8 addr[ETH_ALEN];
++		unsigned int refs;
++		int result;		/* last MLT write result */
++	} macs[SPE_FT_MACS];
++	u64 hits, punts, busy, drops, refused;
++};
++
++static DEFINE_MUTEX(spe_ft_mutex);	/* control path; one SYSPORT instance */
++static LIST_HEAD(spe_ft_block_list);
++
++static u16 sysport_tx_avail(struct bcmbca_sysport *priv);
++static u16 sysport_tx_submit(struct bcmbca_sysport *priv, struct sk_buff *skb,
++			     dma_addr_t dma, u16 spe_index);
++
++static int sysport_spe_wait_tx(struct bcmbca_sysport *priv, u16 prod)
++{
++	u16 cons;
++
++	/* Same completion boundary used by TX NAPI to release packet DMA. */
++	return read_poll_timeout_atomic(le16_to_cpu, cons, cons == prod,
++					2, SPE_TIMEOUT_US, false,
++					READ_ONCE(priv->csb[0]));
++}
++
++static int sysport_spe_invalidate(struct bcmbca_sysport *priv, u16 slot)
++{
++	u32 value;
++
++	sysport_writel(priv, SPE_CACHE_BUSY | slot, SPE_CACHE_CMD);
++	return readl_poll_timeout_atomic(priv->base + SPE_CACHE_CMD, value,
++					 !(value & SPE_CACHE_BUSY), 2,
++					 SPE_TIMEOUT_US);
++}
++
++static bool spe_ft_xmit(struct bcmbca_sysport *priv, struct spe_ft *ft,
++			struct spe_ft_flow *f, void *buf, unsigned int len,
++			unsigned int l3len)
++{
++	struct netdev_queue *txq = netdev_get_tx_queue(priv->ndev, 0);
++	struct sk_buff *skb;
++	dma_addr_t dma;
++
++	if (!__netif_tx_trylock(txq)) {
++		ft->busy++;
++		return false;
++	}
++	if (netif_xmit_frozen_or_stopped(txq) || !sysport_tx_avail(priv)) {
++		__netif_tx_unlock(txq);
++		ft->busy++;
++		return false;
++	}
++	skb = napi_build_skb(buf, RX_BUF_ALLOC);
++	if (!skb) {
++		__netif_tx_unlock(txq);
++		ft->busy++;
++		return false;
++	}
++	skb_reserve(skb, NET_SKB_PAD + RSB_LEN);
++	skb_put(skb, len);
++	dma = dma_map_single(priv->dev, skb->data, skb->len, DMA_TO_DEVICE);
++	if (dma_mapping_error(priv->dev, dma)) {
++		__netif_tx_unlock(txq);
++		dev_kfree_skb_any(skb);
++		ft->drops++;
++		return true;
++	}
++	sysport_tx_submit(priv, skb, dma, f->slot);
++	netif_txq_maybe_stop(txq, sysport_tx_avail(priv), 1, TX_RING_SIZE / 2);
++	__netif_tx_unlock(txq);
++
++	u64_stats_update_begin(&f->syncp);
++	u64_stats_inc(&f->packets);
++	u64_stats_add(&f->bytes, l3len);
++	u64_stats_update_end(&f->syncp);
++	if (READ_ONCE(f->last_used) != jiffies)
++		WRITE_ONCE(f->last_used, jiffies);
++	ft->hits++;
++	return true;
++}
++
++/* NAPI context, after the RX status/length checks. True: buffer consumed. */
++static bool spe_ft_rx(struct bcmbca_sysport *priv, void *buf, unsigned int len)
++{
++	const u8 *rsb = buf + NET_SKB_PAD;
++	struct spe_ft_flow *f;
++	struct spe_ft *ft;
++	u32 w0, w1, w2, w3;
++	bool sent = false;
++
++	if (!rcu_access_pointer(priv->spe_ft))
++		return false;
++	/* rx errors, exceptions, not plain IPv4 (VLAN/PPPoE/LLC/tunnel), not valid UCAST_L3 */
++	if ((rsb[1] & 0x70) || (rsb[14] & SPE_FT_PUNT14) || rsb[15] != 0x01 ||
++	    (rsb[19] & 0xe0) != 0xa0)
++		return false;
++	w0 = get_unaligned_le32(rsb + 16);
++	w1 = get_unaligned_le32(rsb + 20);
++	w2 = get_unaligned_le32(rsb + 24);
++	w3 = get_unaligned_le32(rsb + 28);
++
++	rcu_read_lock();
++	ft = rcu_dereference(priv->spe_ft);
++	if (!ft || !READ_ONCE(ft->hw_on))
++		goto out;
++	hlist_for_each_entry_rcu(f, &ft->buckets[spe_ft_hash(w0, w1, w2, w3)], node) {
++		if (f->key[1] != w1 || f->key[2] != w2 || f->key[3] != w3 ||
++		    (w0 & f->mask0) != f->key[0])
++			continue;
++		/* stock MTU gate; DF/fragmentation handled by the software path */
++		if (get_unaligned_le16(rsb + 8) > f->mtu) {
++			ft->punts++;
++			break;
++		}
++		sent = spe_ft_xmit(priv, ft, f, buf, len, get_unaligned_le16(rsb + 8));
++		break;
++	}
++out:
++	rcu_read_unlock();
++	return sent;
++}
++
++/* ---- slots ---- */
++
++static void spe_ft_reap(struct spe_ft *ft, bool all)
++{
++	/* pairs with the TX NAPI store of tx_cons */
++	u16 cons = smp_load_acquire(&ft->priv->tx_cons);
++	struct spe_ft_flow *f, *tmp;
++
++	spin_lock_bh(&ft->retire_lock);
++	list_for_each_entry_safe(f, tmp, &ft->retired, retire) {
++		if (!all && (s16)(cons - f->retire_prod) < 0)
++			continue;
++		clear_bit(f->slot, ft->used);
++		list_del(&f->retire);
++		kfree(f);
++	}
++	spin_unlock_bh(&ft->retire_lock);
++}
++
++/* After a grace period no NAPI pass can submit the slot any more. */
++static void spe_ft_rcu_retire(struct rcu_head *head)
++{
++	struct spe_ft_flow *f = container_of(head, struct spe_ft_flow, rcu);
++	struct spe_ft *ft = f->ft;
++
++	/* every descriptor naming the slot is at or below this producer index */
++	f->retire_prod = READ_ONCE(ft->priv->tx_prod);
++	spin_lock(&ft->retire_lock);
++	list_add_tail(&f->retire, &ft->retired);
++	spin_unlock(&ft->retire_lock);
++}
++
++static int spe_ft_slot_alloc(struct spe_ft *ft)
++{
++	unsigned int slot = find_first_zero_bit(ft->used, SPE_FT_SLOTS);
++
++	if (slot >= SPE_FT_SLOTS) {
++		spe_ft_reap(ft, false);
++		slot = find_first_zero_bit(ft->used, SPE_FT_SLOTS);
++		if (slot >= SPE_FT_SLOTS)
++			return -ENOSPC;
++	}
++	set_bit(slot, ft->used);
++	return slot;
++}
++
++/* ---- engine on/off (mutex held) ---- */
++
++static int spe_ft_hw_start(struct spe_ft *ft)
++{
++	struct bcmbca_sysport *priv = ft->priv;
++	unsigned int slot;
++	int ret = 0;
++
++	netif_tx_lock_bh(priv->ndev);
++	if ((sysport_readl(priv, SPE_CONTROL) & SPE_EN) ||
++	    sysport_readl(priv, SPE_LIST_LO) || sysport_readl(priv, SPE_LIST_HI)) {
++		ret = -EBUSY;	/* engine already in use */
++		goto unlock;
++	}
++	dma_wmb();
++	sysport_writel(priv, lower_32_bits(ft->lists_dma), SPE_LIST_LO);
++	sysport_writel(priv, upper_32_bits(ft->lists_dma), SPE_LIST_HI);
++	sysport_rmw(priv, SPE_CONTROL, 0, SPE_EN);
++	sysport_readl(priv, SPE_CONTROL);
++	/* let RXCHK parse past the in-frame Broadcom tag, as the vendor driver does */
++	ft->rxchk_saved = sysport_readl(priv, RXCHK_CONTROL);
++	sysport_rmw(priv, RXCHK_CONTROL, 0, RXCHK_PARSE_BRCM_TAG);
++	/* a reopen may have reset the MAC lookup table */
++	for (slot = 0; slot < SPE_FT_MACS; slot++)
++		if (ft->macs[slot].refs)
++			ft->macs[slot].result = sysport_mlt_cmd(priv, ft->macs[slot].addr,
++								MLT_CMD_WR);
++	/* after a reopen the cache may hold stale copies of live slots */
++	for_each_set_bit(slot, ft->used, SPE_FT_SLOTS) {
++		ret = sysport_spe_invalidate(priv, slot);
++		if (ret)
++			break;
++	}
++	if (ret) {
++		sysport_writel(priv, ft->rxchk_saved, RXCHK_CONTROL);
++		sysport_rmw(priv, SPE_CONTROL, SPE_EN, 0);
++		sysport_writel(priv, 0, SPE_LIST_LO);
++		sysport_writel(priv, 0, SPE_LIST_HI);
++	} else {
++		WRITE_ONCE(ft->hw_on, true);
++	}
++unlock:
++	netif_tx_unlock_bh(priv->ndev);
++	return ret;
++}
++
++static int spe_ft_hw_stop(struct spe_ft *ft)
++{
++	struct bcmbca_sysport *priv = ft->priv;
++	int ret;
++
++	if (!ft->hw_on)
++		return 0;
++	WRITE_ONCE(ft->hw_on, false);
++	synchronize_net();
++	netif_tx_lock_bh(priv->ndev);
++	ret = sysport_spe_wait_tx(priv, priv->tx_prod);
++	sysport_rmw(priv, SPE_CONTROL, SPE_EN, 0);
++	sysport_readl(priv, SPE_CONTROL);
++	sysport_writel(priv, ft->rxchk_saved, RXCHK_CONTROL);
++	if (!ret) {
++		sysport_writel(priv, 0, SPE_LIST_LO);
++		sysport_writel(priv, 0, SPE_LIST_HI);
++	}
++	netif_tx_unlock_bh(priv->ndev);
++	return ret;
++}
++
++/* ---- flow_cls commands (mutex held) ---- */
++
++static struct net_device *spe_ft_user_port(struct bcmbca_sysport *priv,
++					   struct net_device *dev, u8 *port)
++{
++	struct dsa_port *dp = dsa_port_from_netdev(dev);
++
++	if (IS_ERR_OR_NULL(dp) || dsa_port_to_conduit(dp) != priv->ndev ||
++	    dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_BRCM || dp->index > 7)
++		return NULL;
++	*port = dp->index;
++	return dev;
++}
++
++static int spe_ft_parse(struct bcmbca_sysport *priv, struct flow_cls_offload *cls,
++			struct spe_ft_rule *r)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
++	u8 eth[12] = {}, eth_set[12] = {}, ip[8], ip_set[8] = {}, l4[4], l4_set[4] = {};
++	struct flow_match_ipv4_addrs addrs;
++	struct flow_match_basic basic;
++	struct flow_match_ports ports;
++	struct flow_match_meta meta;
++	struct flow_action_entry *act;
++	struct net_device *in;
++	bool redirect = false;
++	int i, ret;
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return -EOPNOTSUPP;
++
++	flow_rule_match_basic(rule, &basic);
++	if (basic.key->n_proto != htons(ETH_P_IP) ||
++	    (basic.key->ip_proto != IPPROTO_TCP && basic.key->ip_proto != IPPROTO_UDP))
++		return -EOPNOTSUPP;
++	r->proto = basic.key->ip_proto;
++
++	flow_rule_match_meta(rule, &meta);
++	in = dev_get_by_index(dev_net(priv->ndev), meta.key->ingress_ifindex);
++	if (!in)
++		return -ENODEV;
++	ret = spe_ft_user_port(priv, in, &r->in_port) ? 0 : -EOPNOTSUPP;
++	dev_put(in);
++	if (ret)
++		return ret;
++
++	flow_rule_match_ipv4_addrs(rule, &addrs);
++	flow_rule_match_ports(rule, &ports);
++	r->saddr = addrs.key->src;
++	r->daddr = addrs.key->dst;
++	r->sport = ports.key->src;
++	r->dport = ports.key->dst;
++	memcpy(ip, &r->saddr, 4);
++	memcpy(ip + 4, &r->daddr, 4);
++	memcpy(l4, &r->sport, 2);
++	memcpy(l4 + 2, &r->dport, 2);
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			switch (act->mangle.htype) {
++			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++				ret = spe_ft_mangle(eth, eth_set, sizeof(eth),
++						    act->mangle.offset,
++						    act->mangle.mask, act->mangle.val);
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++				if (act->mangle.offset < offsetof(struct iphdr, saddr))
++					return -EOPNOTSUPP;
++				ret = spe_ft_mangle(ip, ip_set, sizeof(ip),
++						    act->mangle.offset - offsetof(struct iphdr, saddr),
++						    act->mangle.mask, act->mangle.val);
++				break;
++			case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++			case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++				ret = spe_ft_mangle(l4, l4_set, sizeof(l4),
++						    act->mangle.offset,
++						    act->mangle.mask, act->mangle.val);
++				break;
++			default:
++				ret = -EOPNOTSUPP;
++			}
++			if (ret)
++				return ret;
++			break;
++		case FLOW_ACTION_CSUM:
++			break;
++		case FLOW_ACTION_REDIRECT:
++			if (redirect || !act->dev ||
++			    !spe_ft_user_port(priv, act->dev, &r->out_port))
++				return -EOPNOTSUPP;
++			r->mtu = READ_ONCE(act->dev->mtu);
++			redirect = true;
++			break;
++		default:	/* VLAN, PPPoE, tunnels, drop, ... */
++			return -EOPNOTSUPP;
++		}
++	}
++	if (!redirect || memchr_inv(eth_set, 1, sizeof(eth_set)))
++		return -EOPNOTSUPP;	/* need the output port and both MACs */
++	memcpy(r->da, eth, ETH_ALEN);
++	memcpy(r->sa, eth + ETH_ALEN, ETH_ALEN);
++	memcpy(&r->new_saddr, ip, 4);
++	memcpy(&r->new_daddr, ip + 4, 4);
++	memcpy(&r->new_sport, l4, 2);
++	memcpy(&r->new_dport, l4 + 2, 2);
++	return 0;
++}
++
++/* Router MAC refcount in the RXCHK MAC lookup table (mutex held). */
++static int spe_ft_mac_get(struct spe_ft *ft, const u8 *mac)
++{
++	int i, free = -1;
++
++	for (i = 0; i < SPE_FT_MACS; i++) {
++		if (ft->macs[i].refs && ether_addr_equal(ft->macs[i].addr, mac)) {
++			ft->macs[i].refs++;
++			return i;
++		}
++		if (!ft->macs[i].refs && free < 0)
++			free = i;
++	}
++	if (free < 0)
++		return -ENOSPC;
++	ft->macs[free].result = sysport_mlt_cmd(ft->priv, mac, MLT_CMD_WR);
++	if (ft->macs[free].result < 0)
++		return ft->macs[free].result;
++	if (!(ft->macs[free].result & MLT_RESULT_OK))
++		netdev_warn(ft->priv->ndev, "SPE ft MLT add %pM result %08x\n",
++			    mac, ft->macs[free].result);
++	ether_addr_copy(ft->macs[free].addr, mac);
++	ft->macs[free].refs = 1;
++	return free;
++}
++
++static void spe_ft_mac_put(struct spe_ft *ft, unsigned int i)
++{
++	int ret;
++
++	if (WARN_ON_ONCE(!ft->macs[i].refs) || --ft->macs[i].refs)
++		return;
++	ret = sysport_mlt_clear(ft->priv, ft->macs[i].addr);
++	if (ret)
++		netdev_warn(ft->priv->ndev, "SPE ft MLT clear %pM failed: %d\n",
++			    ft->macs[i].addr, ret);
++}
++
++static struct spe_ft_flow *spe_ft_find(struct spe_ft *ft, unsigned long cookie)
++{
++	struct spe_ft_flow *f;
++
++	hash_for_each_possible(ft->cookies, f, cnode, cookie)
++		if (f->cookie == cookie)
++			return f;
++	return NULL;
++}
++
++static void spe_ft_unlink(struct spe_ft *ft, struct spe_ft_flow *f)
++{
++	hlist_del_rcu(&f->node);
++	hash_del(&f->cnode);
++	spe_ft_mac_put(ft, f->mac_idx);
++	ft->nflows--;
++	call_rcu(&f->rcu, spe_ft_rcu_retire);
++}
++
++static int spe_ft_replace(struct spe_ft *ft, struct flow_cls_offload *cls)
++{
++	struct bcmbca_sysport *priv = ft->priv;
++	__be32 words[SPE_FT_MAX_WORDS];
++	struct spe_ft_rule r = {};
++	struct spe_ft_flow *f;
++	u32 mask[4];
++	int n, slot, ret;
++
++	if (!(priv->ndev->features & NETIF_F_HW_TC) || !ft->hw_on)
++		return -EOPNOTSUPP;
++	if (spe_ft_find(ft, cls->cookie))
++		return -EEXIST;
++	ret = spe_ft_parse(priv, cls, &r);
++	if (ret) {
++		ft->refused++;
++		return ret;
++	}
++	f = kzalloc(sizeof(*f), GFP_KERNEL);
++	if (!f)
++		return -ENOMEM;
++	slot = spe_ft_slot_alloc(ft);
++	if (slot < 0) {
++		kfree(f);
++		return slot;
++	}
++	n = spe_ft_encode(&r, words);
++	memset(ft->lists + slot * SPE_LIST_SIZE, 0xff, SPE_LIST_SIZE);
++	memcpy(ft->lists + slot * SPE_LIST_SIZE, words, n * sizeof(words[0]));
++	wmb();		/* list in memory before the cache can refetch it */
++	ret = sysport_spe_invalidate(priv, slot);
++	if (!ret) {
++		/* frames of the opposite direction are addressed to this SA */
++		ret = spe_ft_mac_get(ft, r.sa);
++		if (ret >= 0) {
++			f->mac_idx = ret;
++			ret = 0;
++		}
++	}
++	if (ret) {
++		clear_bit(slot, ft->used);
++		kfree(f);
++		return ret;
++	}
++
++	f->ft = ft;
++	f->cookie = cls->cookie;
++	f->slot = slot;
++	f->mtu = r.mtu;
++	spe_ft_key(&r, f->key, mask);
++	f->mask0 = mask[0];
++	u64_stats_init(&f->syncp);
++	f->last_used = jiffies;
++	hash_add(ft->cookies, &f->cnode, f->cookie);
++	hlist_add_head_rcu(&f->node,
++			   &ft->buckets[spe_ft_hash(f->key[0], f->key[1], f->key[2], f->key[3])]);
++	ft->nflows++;
++	return 0;
++}
++
++static int spe_ft_stats(struct spe_ft *ft, struct flow_cls_offload *cls)
++{
++	struct spe_ft_flow *f = spe_ft_find(ft, cls->cookie);
++	unsigned int start;
++	u64 pkts, bytes;
++
++	if (!f)
++		return -ENOENT;
++	do {
++		start = u64_stats_fetch_begin(&f->syncp);
++		pkts = u64_stats_read(&f->packets);
++		bytes = u64_stats_read(&f->bytes);
++	} while (u64_stats_fetch_retry(&f->syncp, start));
++	flow_stats_update(&cls->stats, bytes - f->rep_bytes, pkts - f->rep_packets,
++			  0, READ_ONCE(f->last_used), FLOW_ACTION_HW_STATS_IMMEDIATE);
++	f->rep_packets = pkts;
++	f->rep_bytes = bytes;
++	return 0;
++}
++
++static int spe_ft_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
++{
++	struct flow_cls_offload *cls = type_data;
++	struct net_device *ndev = cb_priv;
++	struct bcmbca_sysport *priv = netdev_priv(ndev);
++	struct spe_ft_flow *f;
++	struct spe_ft *ft;
++	int ret = -EOPNOTSUPP;
++
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++	mutex_lock(&spe_ft_mutex);
++	ft = rcu_dereference_protected(priv->spe_ft, lockdep_is_held(&spe_ft_mutex));
++	if (!ft)
++		goto out;
++	switch (cls->command) {
++	case FLOW_CLS_REPLACE:
++		ret = spe_ft_replace(ft, cls);
++		break;
++	case FLOW_CLS_DESTROY:
++		f = spe_ft_find(ft, cls->cookie);
++		ret = f ? 0 : -ENOENT;
++		if (f)
++			spe_ft_unlink(ft, f);
++		break;
++	case FLOW_CLS_STATS:
++		ret = spe_ft_stats(ft, cls);
++		break;
++	default:
++		break;
++	}
++out:
++	mutex_unlock(&spe_ft_mutex);
++	return ret;
++}
++
++/* ---- lifetime (mutex held) ---- */
++
++static int spe_ft_create(struct bcmbca_sysport *priv)
++{
++	struct spe_ft *ft;
++	int ret;
++
++	ft = kvzalloc_obj(*ft, GFP_KERNEL);
++	if (!ft)
++		return -ENOMEM;
++	ft->lists = dma_alloc_coherent(priv->dev, SPE_FT_SLOTS * SPE_LIST_SIZE,
++				       &ft->lists_dma, GFP_KERNEL);
++	if (!ft->lists) {
++		kvfree(ft);
++		return -ENOMEM;
++	}
++	memset(ft->lists, 0xff, SPE_FT_SLOTS * SPE_LIST_SIZE);
++	ft->priv = priv;
++	hash_init(ft->cookies);
++	spin_lock_init(&ft->retire_lock);
++	INIT_LIST_HEAD(&ft->retired);
++	if (netif_running(priv->ndev)) {
++		ret = spe_ft_hw_start(ft);
++		if (ret) {
++			dma_free_coherent(priv->dev, SPE_FT_SLOTS * SPE_LIST_SIZE,
++					  ft->lists, ft->lists_dma);
++			kvfree(ft);
++			return ret;
++		}
++	}
++	rcu_assign_pointer(priv->spe_ft, ft);
++	return 0;
++}
++
++static void spe_ft_destroy(struct bcmbca_sysport *priv)
++{
++	struct spe_ft *ft = rcu_dereference_protected(priv->spe_ft,
++						      lockdep_is_held(&spe_ft_mutex));
++	struct spe_ft_flow *f;
++	struct hlist_node *tmp;
++	int bkt;
++
++	if (!ft)
++		return;
++	hash_for_each_safe(ft->cookies, bkt, tmp, f, cnode)
++		spe_ft_unlink(ft, f);
++	if (spe_ft_hw_stop(ft)) {
++		/* a descriptor may still reference the lists: leak them */
++		netdev_warn(priv->ndev, "SPE flowtable drain failed, lists retained\n");
++		RCU_INIT_POINTER(priv->spe_ft, NULL);
++		return;
++	}
++	RCU_INIT_POINTER(priv->spe_ft, NULL);
++	synchronize_net();
++	rcu_barrier();		/* all spe_ft_rcu_retire() callbacks have run */
++	spe_ft_reap(ft, true);	/* TX drained, engine off */
++	dma_free_coherent(priv->dev, SPE_FT_SLOTS * SPE_LIST_SIZE,
++			  ft->lists, ft->lists_dma);
++	kvfree(ft);
++}
++
++static int sysport_setup_tc_ft(struct net_device *ndev, struct flow_block_offload *f)
++{
++	struct bcmbca_sysport *priv = netdev_priv(ndev);
++	struct flow_block_cb *block_cb;
++	int ret = 0;
++
++	if (!of_device_is_compatible(priv->dev->of_node, "brcm,bcm63178-systemport"))
++		return -EOPNOTSUPP;
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++	f->driver_block_list = &spe_ft_block_list;
++
++	mutex_lock(&spe_ft_mutex);
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, spe_ft_block_cb, ndev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			break;
++		}
++		if (!rcu_access_pointer(priv->spe_ft)) {
++			ret = spe_ft_create(priv);
++			if (ret)
++				break;
++		}
++		block_cb = flow_block_cb_alloc(spe_ft_block_cb, ndev, ndev, NULL);
++		if (IS_ERR(block_cb)) {
++			ret = PTR_ERR(block_cb);
++			if (list_empty(&spe_ft_block_list))
++				spe_ft_destroy(priv);
++			break;
++		}
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &spe_ft_block_list);
++		break;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, spe_ft_block_cb, ndev);
++		if (!block_cb) {
++			ret = -ENOENT;
++			break;
++		}
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++			if (list_empty(&spe_ft_block_list))
++				spe_ft_destroy(priv);
++		}
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++	}
++	mutex_unlock(&spe_ft_mutex);
++	return ret;
++}
++
++static int sysport_setup_tc(struct net_device *ndev, enum tc_setup_type type,
++			    void *type_data)
++{
++	return type == TC_SETUP_FT ? sysport_setup_tc_ft(ndev, type_data) : -EOPNOTSUPP;
++}
++
++/*
++ * fw4 puts every zone device into one "flags offload" flowtable, and binding
++ * fails (-EOPNOTSUPP) if any device has neither ndo_setup_tc nor an indirect
++ * block callback; brcmfmac (wlan0, the AP interfaces) has neither. fw4 then
++ * falls back to software for all devices. So claim such devices with a block
++ * that refuses every rule: the flowtable binds, flows between our DSA ports
++ * are offloaded by spe_ft_block_cb, and flows touching the other devices stay
++ * on the software flowtable fast path. They are retried at most once a
++ * second per flow (flow_offload_refresh).
++ */
++static LIST_HEAD(spe_ft_indr_list);
++
++static int spe_ft_indr_noop_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
++{
++	return -EOPNOTSUPP;
++}
++
++static int spe_ft_indr_setup(struct net_device *dev, struct Qdisc *sch, void *cb_priv,
++			     enum tc_setup_type type, void *type_data, void *data,
++			     void (*cleanup)(struct flow_block_cb *block_cb))
++{
++	struct bcmbca_sysport *priv = cb_priv;
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++	int ret = 0;
++
++	if (type != TC_SETUP_FT || !f || f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS ||
++	    !net_eq(dev_net(dev), dev_net(priv->ndev)))
++		return -EOPNOTSUPP;
++	f->driver_block_list = &spe_ft_indr_list;
++
++	mutex_lock(&spe_ft_mutex);
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		if (flow_block_cb_lookup(f->block, spe_ft_indr_noop_cb, dev)) {
++			ret = -EBUSY;
++			break;
++		}
++		block_cb = flow_indr_block_cb_alloc(spe_ft_indr_noop_cb, dev, dev, NULL,
++						    f, dev, sch, data, priv, cleanup);
++		if (IS_ERR(block_cb)) {
++			ret = PTR_ERR(block_cb);
++			break;
++		}
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &spe_ft_indr_list);
++		break;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, spe_ft_indr_noop_cb, dev);
++		if (!block_cb) {
++			ret = -ENOENT;
++			break;
++		}
++		flow_indr_block_cb_remove(block_cb, f);
++		list_del(&block_cb->driver_list);
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++	}
++	mutex_unlock(&spe_ft_mutex);
++	return ret;
++}
++
++static void spe_ft_indr_release(void *cb_priv)
++{
++}
++
++/* probe, after register_netdev(); remove, before unregister_netdev() */
++static void spe_ft_probe(struct bcmbca_sysport *priv)
++{
++	if (of_device_is_compatible(priv->dev->of_node, "brcm,bcm63178-systemport") &&
++	    flow_indr_dev_register(spe_ft_indr_setup, priv))
++		netdev_warn(priv->ndev, "SPE flowtable: no indirect block for Wi-Fi devices\n");
++}
++
++static void spe_ft_remove(struct bcmbca_sysport *priv)
++{
++	if (of_device_is_compatible(priv->dev->of_node, "brcm,bcm63178-systemport"))
++		flow_indr_dev_unregister(spe_ft_indr_setup, priv, spe_ft_indr_release);
++}
++
++/* ndo_open after sysport_hw_init(), ndo_stop before NAPI/DMA teardown. */
++static void spe_ft_open(struct bcmbca_sysport *priv)
++{
++	struct spe_ft *ft;
++
++	mutex_lock(&spe_ft_mutex);
++	ft = rcu_dereference_protected(priv->spe_ft, lockdep_is_held(&spe_ft_mutex));
++	if (ft && spe_ft_hw_start(ft))
++		netdev_warn(priv->ndev, "SPE flowtable engine not restarted\n");
++	mutex_unlock(&spe_ft_mutex);
++}
++
++static void spe_ft_stop(struct bcmbca_sysport *priv)
++{
++	struct spe_ft *ft;
++
++	mutex_lock(&spe_ft_mutex);
++	ft = rcu_dereference_protected(priv->spe_ft, lockdep_is_held(&spe_ft_mutex));
++	if (ft) {
++		if (spe_ft_hw_stop(ft))
++			netdev_warn(priv->ndev, "SPE flowtable drain failed on stop\n");
++		/* ring indexes restart at 0 on open: settle retirements now */
++		rcu_barrier();
++		spe_ft_reap(ft, true);
++	}
++	mutex_unlock(&spe_ft_mutex);
++}
++
++static unsigned int spe_ft_nmacs(struct spe_ft *ft)
++{
++	unsigned int i, n = 0;
++
++	for (i = 0; i < SPE_FT_MACS; i++)
++		n += !!ft->macs[i].refs;
++	return n;
++}
++
++static ssize_t spe_ft_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct net_device *ndev = dev_get_drvdata(dev);
++	struct bcmbca_sysport *priv = netdev_priv(ndev);
++	struct spe_ft *ft;
++	ssize_t len;
++
++	mutex_lock(&spe_ft_mutex);
++	ft = rcu_dereference_protected(priv->spe_ft, lockdep_is_held(&spe_ft_mutex));
++	len = sysfs_emit(buf,
++			 "active=%d hw=%d flows=%u slots=%u hits=%llu punts=%llu busy=%llu drops=%llu refused=%llu\n"
++			 "spe_ctrl=%08x miss=%u hit=%u rxchk=%08x macs=%u\n",
++			 !!ft, ft ? ft->hw_on : 0, ft ? ft->nflows : 0,
++			 ft ? (unsigned int)bitmap_weight(ft->used, SPE_FT_SLOTS) : 0,
++			 ft ? ft->hits : 0, ft ? ft->punts : 0, ft ? ft->busy : 0,
++			 ft ? ft->drops : 0, ft ? ft->refused : 0,
++			 sysport_readl(priv, SPE_CONTROL),
++			 sysport_readl(priv, SPE_CACHE_MISS), sysport_readl(priv, SPE_CACHE_HIT),
++			 sysport_readl(priv, RXCHK_CONTROL), ft ? spe_ft_nmacs(ft) : 0);
++	mutex_unlock(&spe_ft_mutex);
++	return len;
++}
++static DEVICE_ATTR_RO(spe_ft);
++
++static struct attribute *sysport_spe_attrs[] = {
++	&dev_attr_spe_ft.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(sysport_spe);
+diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h
+new file mode 100644
+index 000000000..84d72f89e
+--- /dev/null
++++ b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Pure helpers for the SYSTEMPORT flowtable offload: classifier key, bucket
++ * hash, SPE command list encoder and mangle folding. They use no driver
++ * state.
++ */
++#ifndef SPE_FT_ENC_H
++#define SPE_FT_ENC_H
++
++#define SPE_FT_BUCKETS		4096
++#define SPE_FT_IP_OFF		18	/* 12 MAC bytes + 4-byte brcm tag + EtherType */
++#define SPE_FT_MAX_WORDS	17
++
++struct spe_ft_rule {
++	u8 da[ETH_ALEN], sa[ETH_ALEN];
++	__be32 saddr, daddr, new_saddr, new_daddr;
++	__be16 sport, dport, new_sport, new_dport;
++	u8 proto, in_port, out_port;
++	u16 mtu;
++};
++
++static inline u32 spe_ft_fold(u32 sum)
++{
++	sum = (sum & 0xffff) + (sum >> 16);
++	return (sum & 0xffff) + (sum >> 16);
++}
++
++static inline u32 spe_ft_csum32(__be32 old, __be32 new)
++{
++	u32 o = be32_to_cpu(old), n = ~be32_to_cpu(new);
++
++	return (o >> 16) + (o & 0xffff) + (n >> 16) + (n & 0xffff);
++}
++
++/* Classifier key: bytes 16..31 of the receive status block (RSB). */
++static void spe_ft_key(const struct spe_ft_rule *r, u32 key[4], u32 mask[4])
++{
++	u8 k[16] = {};
++
++	k[2] = r->proto;
++	k[3] = 0x80 | 1 << 5 | (r->in_port & 7);	/* valid, UCAST_L3, phy 0 */
++	put_unaligned_le32(be32_to_cpu(r->daddr), k + 4);
++	put_unaligned_le32(be32_to_cpu(r->saddr), k + 8);
++	put_unaligned_le16(be16_to_cpu(r->dport), k + 12);
++	put_unaligned_le16(be16_to_cpu(r->sport), k + 14);
++	for (int i = 0; i < 4; i++)
++		key[i] = get_unaligned_le32(k + 4 * i);
++	/* TOS is not in the flowtable tuple; byte 1 and the phy field are not modelled. */
++	mask[0] = 0xe7ff0000;	/* tos, byte 1 (unknown), ingress phy */
++	mask[1] = ~0U;
++	mask[2] = ~0U;
++	mask[3] = ~0U;
++	key[0] &= mask[0];
++}
++
++static inline u32 spe_ft_hash(u32 w0, u32 w1, u32 w2, u32 w3)
++{
++	u32 h = w1 ^ w2 ^ w3 ^ ((w0 >> 16) & 0xff);	/* addresses, ports, proto */
++
++	h ^= h >> 16;
++	return (h ^ h >> 8) & (SPE_FT_BUCKETS - 1);
++}
++
++#define SPE_W_REPLACE(byte, v)	(0x43800000 | ((byte) / 2) << 16 | (v))
++
++/* Build the SPE command words for a flow. Returns the word count. */
++static int spe_ft_encode(const struct spe_ft_rule *r, __be32 *out)
++{
++	u32 w[SPE_FT_MAX_WORDS], ip = 0, l4 = 0;
++	unsigned int n = 0, i, l4csum;
++	bool nat = false;
++	u8 l2[12];
++
++	memcpy(l2, r->da, ETH_ALEN);
++	memcpy(l2 + ETH_ALEN, r->sa, ETH_ALEN);
++	for (i = 0; i < 12; i += 2)
++		w[n++] = SPE_W_REPLACE(i, l2[i] << 8 | l2[i + 1]);
++	w[n++] = SPE_W_REPLACE(12, 0x2000);		/* brcm egress tag, opcode 1 */
++	w[n++] = SPE_W_REPLACE(14, BIT(r->out_port));
++	if (r->saddr != r->new_saddr || r->sport != r->new_sport) {
++		u32 a = be32_to_cpu(r->new_saddr);
++
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 12, a >> 16);
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 14, a & 0xffff);
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 20, be16_to_cpu(r->new_sport));
++		ip += spe_ft_csum32(r->saddr, r->new_saddr);
++		l4 += be16_to_cpu(r->sport) + (be16_to_cpu(r->new_sport) ^ 0xffff);
++		nat = true;
++	}
++	if (r->daddr != r->new_daddr || r->dport != r->new_dport) {
++		u32 a = be32_to_cpu(r->new_daddr);
++
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 16, a >> 16);
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 18, a & 0xffff);
++		w[n++] = SPE_W_REPLACE(SPE_FT_IP_OFF + 22, be16_to_cpu(r->new_dport));
++		ip += spe_ft_csum32(r->daddr, r->new_daddr);
++		l4 += be16_to_cpu(r->dport) + (be16_to_cpu(r->new_dport) ^ 0xffff);
++		nat = true;
++	}
++	ip = spe_ft_fold(ip);
++	/* TTL is the high byte of word 4 of the IPv4 header */
++	w[n++] = 0x4a8080ff | ((SPE_FT_IP_OFF + 8) / 2) << 16 | ((SPE_FT_IP_OFF + 8) / 2) << 8;
++	w[n++] = 0x50800000 | ((SPE_FT_IP_OFF + 10) / 2) << 16 | spe_ft_fold(ip + 0x100);
++	if (nat) {
++		l4csum = SPE_FT_IP_OFF + (r->proto == IPPROTO_UDP ? 26 : 36);
++		w[n++] = (r->proto == IPPROTO_UDP ? 0x51800000 : 0x50800000) |
++			 (l4csum / 2) << 16 | spe_ft_fold(ip + l4);
++	}
++	w[n - 1] |= 0x80000000;				/* END */
++	for (i = 0; i < n; i++)
++		out[i] = cpu_to_be32(w[i]);
++	return n;
++}
++
++/*
++ * Apply one FLOW_ACTION_MANGLE (memory-order mask/val, mask bits kept) to a
++ * byte image. Only whole-byte replacement is accepted.
++ */
++static int spe_ft_mangle(u8 *img, u8 *set, unsigned int size, unsigned int off,
++			 u32 mask, u32 val)
++{
++	const u8 *m = (const u8 *)&mask, *v = (const u8 *)&val;
++
++	if (off + 4 > size)
++		return -EOPNOTSUPP;
++	for (int i = 0; i < 4; i++) {
++		if (m[i] == 0xff)
++			continue;
++		if (m[i])
++			return -EOPNOTSUPP;
++		img[off + i] = v[i];
++		set[off + i] = 1;
++	}
++	return 0;
++}
++
++#endif
+diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport_mlt.h b/drivers/net/ethernet/broadcom/bcmbca_sysport_mlt.h
+new file mode 100644
+index 000000000..696dc525b
+--- /dev/null
++++ b/drivers/net/ethernet/broadcom/bcmbca_sysport_mlt.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * RXCHK MAC lookup table (MLT).
++ *
++ * RXCHK emits the IPv4 5-tuple key (RSB tuple type 1) only for frames whose
++ * destination MAC is a host MAC in the MLT. Frames to any other address get
++ * an L2 key (EtherType and the CRC-32 of both MAC addresses), which is the
++ * same for all traffic between two hosts. The table is enabled by
++ * RXCHK_MLT_EN but starts empty.
++ *
++ * Command encoding:
++ *   MLT_DATA0    = MAC bytes 2..5, big-endian
++ *   MLT_CMDDATA1 = START_BUSY | cmd << 24 | MAC bytes 0..1; a write
++ *                  (cmd 0, hash table) also carries the host flags 0x18 << 16,
++ *                  search (3) and clear (4) carry only the MAC bits
++ *   result bit 21 = match, bit 11 of a write result = success
++ */
++#ifndef SPE_MLT_H
++#define SPE_MLT_H
++
++#define RXCHK_MLT_CMDDATA1	0x0358
++#define RXCHK_MLT_DATA0		0x035c
++#define  MLT_START_BUSY		BIT(28)
++#define  MLT_CMD_WR		0
++#define  MLT_CMD_SEARCH		3
++#define  MLT_CMD_CLR		4
++#define  MLT_MATCH		BIT(21)
++#define  MLT_HOST_FLAGS		(0x18 << 16)
++#define  MLT_RESULT_OK		BIT(11)
++
++/* Returns the raw result word (>= 0) or -ETIMEDOUT. Caller serialises. */
++static int sysport_mlt_cmd(struct bcmbca_sysport *priv, const u8 *mac, u32 cmd)
++{
++	u32 val;
++	int ret;
++
++	sysport_writel(priv, get_unaligned_be32(mac + 2), RXCHK_MLT_DATA0);
++	sysport_writel(priv, MLT_START_BUSY | cmd << 24 |
++			     (cmd == MLT_CMD_WR ? MLT_HOST_FLAGS : 0) |
++			     get_unaligned_be16(mac), RXCHK_MLT_CMDDATA1);
++	ret = readl_poll_timeout_atomic(priv->base + RXCHK_MLT_CMDDATA1, val,
++					!(val & MLT_START_BUSY), 2, 1000);
++	return ret ? ret : (int)(val & 0x7fffffff);
++}
++
++/* Clear an entry and check with a search that it is gone. */
++static int sysport_mlt_clear(struct bcmbca_sysport *priv, const u8 *mac)
++{
++	int ret = sysport_mlt_cmd(priv, mac, MLT_CMD_CLR);
++
++	if (ret < 0)
++		return ret;
++	ret = sysport_mlt_cmd(priv, mac, MLT_CMD_SEARCH);
++	if (ret < 0)
++		return ret;
++	return (ret & MLT_MATCH) ? -EEXIST : 0;
++}
++
++#endif
+-- 
+2.43.0
+

@@ -1,0 +1,108 @@
+From e4a48b81cfe43d13a05ebfe0614334c355f15e00 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:00:47 +0000
+Subject: [PATCH 04/16] net: bcmbca_sysport: factor out TX descriptor
+ submission
+
+Move the filling of a TX descriptor and the doorbell write out of
+sysport_xmit() into sysport_tx_submit(). The helper also takes the
+SYSTEMPORT packet engine (SPE) command list index, which goes into the
+high half of descriptor word 3. Normal transmits pass SPE_LIST_BYPASS,
+meaning no command list, so the SPE leaves them untouched once it is
+enabled.
+
+The flowtable offload added next submits forwarded RX buffers through
+the same helper.
+---
+ .../net/ethernet/broadcom/bcmbca_sysport.c    | 56 ++++++++++---------
+ 1 file changed, 30 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport.c b/drivers/net/ethernet/broadcom/bcmbca_sysport.c
+index 7fb4224aa..cae09453f 100644
+--- a/drivers/net/ethernet/broadcom/bcmbca_sysport.c
++++ b/drivers/net/ethernet/broadcom/bcmbca_sysport.c
+@@ -125,6 +125,9 @@
+ #define TDMA_CSB_ADDR_LO		0x48ec
+ #define TDMA_CSB_ADDR_HI		0x48f0
+ 
++/* TX descriptor word 3, high half: SPE list index (none for normal TX) */
++#define SPE_LIST_BYPASS			0xffff
++
+ /* GIB, link to the switch IMP port (BCM63178) */
+ #define GIB_CONTROL			0x8000
+ #define  GIB_TX_EN			BIT(0)
+@@ -570,15 +573,37 @@ static irqreturn_t sysport_tx_isr(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++static u16 sysport_tx_submit(struct bcmbca_sysport *priv, struct sk_buff *skb,
++			     dma_addr_t dma, u16 spe_index)
++{
++	u16 prod = priv->tx_prod;
++	unsigned int idx = prod & (TX_RING_SIZE - 1);
++	struct sysport_tx_slot *slot = &priv->tx_slots[idx];
++	struct sysport_tx_desc *desc = &priv->tx_ring[idx];
++
++	slot->skb = skb;
++	slot->dma = dma;
++	slot->len = skb->len;
++	desc->addr = cpu_to_le32(lower_32_bits(dma));
++	desc->len_status = cpu_to_le32(FIELD_PREP(TX_DESC_LEN, skb->len) |
++				       TX_DESC_SOP | TX_DESC_EOP |
++				       TX_DESC_APP_CRC |
++				       (upper_32_bits(dma) & 0xff));
++	desc->tag = 0;
++	desc->vid = cpu_to_le32((u32)spe_index << 16);
++
++	netdev_sent_queue(priv->ndev, skb->len);
++	WRITE_ONCE(priv->tx_prod, ++prod);
++	dma_wmb();	/* descriptor before the doorbell */
++	sysport_writel(priv, prod, TDMA_DESC_RING_PROD_CONS(0));
++	return prod;
++}
++
+ static netdev_tx_t sysport_xmit(struct sk_buff *skb, struct net_device *ndev)
+ {
+ 	struct bcmbca_sysport *priv = netdev_priv(ndev);
+ 	struct netdev_queue *txq = netdev_get_tx_queue(ndev, 0);
+-	struct sysport_tx_desc *desc;
+-	struct sysport_tx_slot *slot;
+-	unsigned int idx;
+ 	dma_addr_t dma;
+-	u16 prod;
+ 
+ 	/* the queue can be woken while the ring is still full */
+ 	if (unlikely(!sysport_tx_avail(priv)) &&
+@@ -609,28 +634,7 @@ static netdev_tx_t sysport_xmit(struct sk_buff *skb, struct net_device *ndev)
+ 		return NETDEV_TX_OK;
+ 	}
+ 
+-	prod = priv->tx_prod;
+-	idx = prod & (TX_RING_SIZE - 1);
+-	slot = &priv->tx_slots[idx];
+-	slot->skb = skb;
+-	slot->dma = dma;
+-	slot->len = skb->len;
+-
+-	desc = &priv->tx_ring[idx];
+-	desc->addr = cpu_to_le32(lower_32_bits(dma));
+-	desc->len_status = cpu_to_le32(FIELD_PREP(TX_DESC_LEN, skb->len) |
+-				       TX_DESC_SOP | TX_DESC_EOP |
+-				       TX_DESC_APP_CRC |
+-				       (upper_32_bits(dma) & 0xff));
+-	desc->tag = 0;
+-	desc->vid = 0;
+-
+-	netdev_sent_queue(ndev, skb->len);
+-	WRITE_ONCE(priv->tx_prod, ++prod);
+-
+-	dma_wmb();	/* descriptor before the doorbell */
+-	writel(prod, priv->base + TDMA_DESC_RING_PROD_CONS(0));
+-
++	sysport_tx_submit(priv, skb, dma, SPE_LIST_BYPASS);
+ 	netif_txq_maybe_stop(txq, sysport_tx_avail(priv), 1, TX_RING_SIZE / 2);
+ 
+ 	return NETDEV_TX_OK;
+-- 
+2.43.0
+

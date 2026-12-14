@@ -1,0 +1,10 @@
+#!/bin/sh
+# RAX50v2: SYSTEMPORT/SPE flowtable offload on by default (wired routed flows).
+# Runs once per new image; afterwards LuCI/uci decide. Turn it off with:
+#   uci set firewall.@defaults[0].flow_offloading_hw=0; uci commit firewall; fw4 reload
+uci -q batch <<'EOF'
+set firewall.@defaults[0].flow_offloading='1'
+set firewall.@defaults[0].flow_offloading_hw='1'
+commit firewall
+EOF
+exit 0
