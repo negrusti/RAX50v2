@@ -21,15 +21,14 @@ the module links a proprietary object and taints the kernel.
 | `tools/check_ko.py` | Offline check that the built module has no branches the ARM module loader rejects |
 | `Kbuild`, `flags.mk` | One module: shim + GPL `hnd` sources + the prepared blob |
 
-**Not included, because they can't be redistributed here or are device-specific:**
+**Not included, because they can't be redistributed here:**
 
 * `blob/wl_orig.o`: Broadcom's `wl.o_saved-63178-arm` (17.10.188.6401) from the Asuswrt-Merlin GPL tree,
   `release/src-rt-5.04axhnd.675x/bcmdrivers/broadcom/net/wl/impl87/main/src/wl/linux/prebuilt/`.
 * `gpl/`: the GPL `hnd` sources, i.e. `impl87/main/` from the same tree. `src/shared`, `src/include`
   and `components/` are used.
-* The board's radio calibration file, `RAX50v2.nvm`. Copy it from the stock firmware
-  (`/etc/wlan/nvram/RAX50v2.nvm`) to `/lib/firmware/wlshim/RAX50v2.nvm` on the router. It contains the
-  board's MAC addresses, so it isn't checked in.
+* The board's radio calibration file, `RAX50v2.nvm`: Netgear's file, from the stock firmware. Extract it
+  from the same Netgear `.chk` the image build uses (see [Getting the NVRAM file](#getting-the-nvram-file)).
 
 ## Building
 
@@ -42,6 +41,18 @@ CROSS_COMPILE=arm-linux-gnueabihf- sh tools/prep_blob.sh
 make -C <linux> O=<build dir> ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf- M=$PWD
 python3 -I tools/check_ko.py wlshim.ko
 ```
+
+## Getting the NVRAM file
+
+From the repository root, with the stock firmware file (needs `unsquashfs` from squashfs-tools):
+
+```
+python3 tools/rax50img.py split RAX50v2-V1.1.7.40_2.1.36.chk stock
+unsquashfs -q -n -d stockfs stock/vol_0_rootfs_ubifs.bin etc/wlan/nvram/RAX50v2.nvm
+md5sum stockfs/etc/wlan/nvram/RAX50v2.nvm      # 5aa1822c9a504162ee6cea2405e4d139
+```
+
+Copy it to `/lib/firmware/wlshim/RAX50v2.nvm` on the router (create the directory first).
 
 ## Installing on the router
 
