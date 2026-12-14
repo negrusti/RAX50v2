@@ -25,8 +25,9 @@ die() { echo "rax-sysupgrade: $*" >&2; exit 1; }
 say() { echo "rax-sysupgrade: $*"; echo "[sysupgrade] $*" > /dev/kmsg; }
 [ -f "$IMG" ] || die "usage: rax-sysupgrade [-n] [-c config.tgz] sysupgrade.tar"
 [ -z "$CONF" ] || [ -s "$CONF" ] || die "settings archive $CONF missing"
-# OpenWrt's BusyBox has no UBI applets: use the static RAX BusyBox shipped next to this script
-for a in ubiattach ubidetach ubimkvol ubirmvol ubiupdatevol; do
+# OpenWrt's BusyBox has no UBI applets, and sysupgrade's stage-2 ramfs has only a few of the usual
+# ones (no head there): fall back to the static RAX BusyBox shipped next to this script
+for a in ubiattach ubidetach ubimkvol ubirmvol ubiupdatevol head cut wc md5sum tar sed mkdir rm cat sync basename grep cp mknod; do
 	command -v $a > /dev/null 2>&1 || eval "$a() { /usr/sbin/busybox-rax $a \"\$@\"; }"
 done
 
@@ -42,6 +43,16 @@ vol_of() {	# volume node of UBI device $1 named $2
 	done
 }
 lebs() { echo $(( ($1 + LEB - 1) / LEB )); }
+# /dev node for UBI device/volume $1 (ubiN or ubiN_M), made from sysfs: in sysupgrade's stage 2
+# procd no longer runs hotplug, so attaching the backup slot or creating volumes there makes no
+# nodes, and an old node may have stale numbers. BusyBox's UBI tools want the /dev/ubiN[_M] names.
+# In a running system hotplug may create the node at the same moment: that one is fine too.
+DV=/dev
+node() {
+	local ma mi
+	IFS=: read ma mi < /sys/class/ubi/$1/dev || die "no sysfs entry for $1"
+	rm -f $DV/$1; mknod $DV/$1 c $ma $mi 2> /dev/null || [ -c $DV/$1 ] || die "mknod $1"
+}
 
 FW=$(mtdnum firmware); BK=$(mtdnum backup)
 [ -n "$FW" ] && [ -n "$BK" ] || die "no firmware/backup partitions (no brcm_blparms from CFE?)"
@@ -88,23 +99,27 @@ if [ -z "$BD" ]; then
 	BD=$(ubidev_of $BK)
 fi
 N=${BD#ubi}
+node $BD
 # 1. invalidate: METADATA first, then everything else
 for name in METADATA METADATACOPY; do
-	v=$(vol_of $BD $name); [ -n "$v" ] && { ubirmvol -n ${v##*_} /dev/$BD || die "rmvol $name"; }
+	v=$(vol_of $BD $name); [ -n "$v" ] && { ubirmvol -n ${v##*_} $DV/$BD || die "rmvol $name"; }
 done
 for v in /sys/class/ubi/${BD}_*; do
-	[ -e "$v" ] && { ubirmvol -n ${v##*_} /dev/$BD || die "rmvol ${v##*/}"; }
+	[ -e "$v" ] && { ubirmvol -n ${v##*_} $DV/$BD || die "rmvol ${v##*/}"; }
 done
 # 2. new volumes (CFE's ids), data, read-back check
-ubimkvol -n 10 -N filestruct_full.bin -t static -s $(( ($(lebs $BS) + 1) * LEB )) /dev/$BD > /dev/null || die "mkvol bootfs"
-ubimkvol -n 1 -N METADATA -s $LEB /dev/$BD > /dev/null || die "mkvol METADATA"
-ubimkvol -n 2 -N METADATACOPY -s $LEB /dev/$BD > /dev/null || die "mkvol METADATACOPY"
-ubimkvol -n 0 -N rootfs -s $(( ($(lebs $RS) + 1) * LEB )) /dev/$BD > /dev/null || die "mkvol rootfs"
-ubimkvol -n 3 -N rootfs_data -m /dev/$BD > /dev/null || die "mkvol rootfs_data"
-ubiupdatevol /dev/${BD}_10 $D/bootfs || die "write bootfs"
-ubiupdatevol /dev/${BD}_0 $D/root || die "write root"
-[ "$(head -c $BS /dev/${BD}_10 | md5sum)" = "$(md5sum < $D/bootfs)" ] || die "bootfs read-back mismatch"
-[ "$(head -c $RS /dev/${BD}_0 | md5sum)" = "$(md5sum < $D/root)" ] || die "root read-back mismatch"
+ubimkvol -n 10 -N filestruct_full.bin -t static -s $(( ($(lebs $BS) + 1) * LEB )) $DV/$BD > /dev/null || die "mkvol bootfs"
+ubimkvol -n 1 -N METADATA -s $LEB $DV/$BD > /dev/null || die "mkvol METADATA"
+ubimkvol -n 2 -N METADATACOPY -s $LEB $DV/$BD > /dev/null || die "mkvol METADATACOPY"
+ubimkvol -n 0 -N rootfs -s $(( ($(lebs $RS) + 1) * LEB )) $DV/$BD > /dev/null || die "mkvol rootfs"
+# rootfs_data takes the rest (explicit size: BusyBox's -m only works on a /dev/ubiN path)
+AV=$(cat /sys/class/ubi/$BD/avail_eraseblocks)
+ubimkvol -n 3 -N rootfs_data -s $(( AV * LEB )) $DV/$BD > /dev/null || die "mkvol rootfs_data"
+for v in 10 1 2 0; do node ${BD}_$v; done
+ubiupdatevol $DV/${BD}_10 $D/bootfs || die "write bootfs"
+ubiupdatevol $DV/${BD}_0 $D/root || die "write root"
+[ "$(head -c $BS $DV/${BD}_10 | md5sum)" = "$(md5sum < $D/bootfs)" ] || die "bootfs read-back mismatch"
+[ "$(head -c $RS $DV/${BD}_0 | md5sum)" = "$(md5sum < $D/root)" ] || die "root read-back mismatch"
 # settings for the new slot's first boot (before the commit, so a failure leaves the slot invalid)
 if [ -n "$CONF" ]; then
 	mkdir -p $T/data && mount -t ubifs ${BD}_3 $T/data || die "cannot mount the new rootfs_data"
@@ -114,8 +129,8 @@ if [ -n "$CONF" ]; then
 fi
 # 3. commit: METADATACOPY, then METADATA
 raxmeta make $NEXT > $T/meta
-ubiupdatevol /dev/${BD}_2 $T/meta && ubiupdatevol /dev/${BD}_1 $T/meta || die "write METADATA"
-for v in 2 1; do raxmeta show /dev/${BD}_$v > /dev/null || die "METADATA $v read-back"; done
+ubiupdatevol $DV/${BD}_2 $T/meta && ubiupdatevol $DV/${BD}_1 $T/meta || die "write METADATA"
+for v in 2 1; do raxmeta show $DV/${BD}_$v > /dev/null || die "METADATA $v read-back"; done
 ubidetach -d $N /dev/ubi_ctrl
 rm -rf $T
 sync
