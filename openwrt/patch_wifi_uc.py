@@ -26,8 +26,12 @@ fn = '''function rax_reusable_wdev(phyidx, mode)
 	// RAX50v2 (BCM6715, brcmfmac): station on the primary interface, APs on secondary ones
 	if (trim(readfile("/tmp/sysinfo/board_name") ?? "") != "netgear,rax50-v2")
 		return find_reusable_wdev(phyidx);
-	if (mode == "ap" && match(readfile("/etc/config/wireless") ?? "", /option mode '?sta'?/))
-		return null;
+	if (mode == "ap") {
+		// hostapd runs jailed as user "network"; if it can't read the config, assume a station may be configured
+		let cfg = readfile("/etc/config/wireless");
+		if (cfg == null || match(cfg, /option mode '?sta'?/))
+			return null;
+	}
 	if (mode != "sta")
 		return find_reusable_wdev(phyidx);
 	let data = nl80211.request(
