@@ -1,0 +1,19 @@
+# wlshim: Broadcom wl blob + rebuilt GPL hnd/osl + shim glue, one module.
+# The prepared blob (blob/wl_prep.o) comes from tools/prep_blob.sh; see README.md.
+include $(src)/flags.mk
+
+HND := siutils aiutils sbutils hndpmu hndlhl bcmutils bcmxtlv bcmsrom bcmotp nicpci pcie_core \
+       hnd_pktq hnd_pktpool
+GPL_OBJS := $(addprefix gpl/src/shared/,$(addsuffix .o,$(HND))) \
+            gpl/components/math/src/bcm_math.o
+SHIM_OBJS := src/wlshim_main.o src/wlshim_glue.o src/wlshim_run.o src/wlshim_osl.o src/wlshim_compat.o src/bskb.o src/wlshim_v2p.o src/wlshim_net.o src/wlshim_cfg.o \
+             src/wlshim_trace.o gen/wl_veneers.o gen/wl_entries.o gen/wl_dead_data.o gen/wl_trace.o
+
+# Broadcom headers + flags for their code and for the osl that implements their API
+$(foreach o,$(GPL_OBJS) src/wlshim_osl.o src/bskb.o src/wlshim_run.o src/wlshim_cfg.o,\
+  $(eval CFLAGS_$(o) := $(WLFLAGS) $(WLINC) $(WLWARN) -include $(src)/include/wlshim_pre.h))
+# shim-only sources: kernel headers + our own
+ccflags-y += -I$(src)/include -I$(src)/src -I$(src)/gen -Wno-missing-prototypes -Wno-missing-declarations
+
+obj-m += wlshim.o
+wlshim-y := $(SHIM_OBJS) $(GPL_OBJS) blob/wl_prep.o

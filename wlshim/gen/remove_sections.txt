@@ -1,0 +1,7 @@
+__bug_table
+.modinfo
+__param
+___ksymtab+wl_pktfwd_lut
+___ksymtab+wl_pktfwd_pktlist_context
+__ksymtab_strings
+.comment

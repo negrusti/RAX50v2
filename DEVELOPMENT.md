@@ -65,8 +65,8 @@ client and a real radar event have not.
   ordering).
 * Patch 14 is still large. It could be split further into AP start,
   station info, HE capabilities and regulatory.
-* The 2.4 GHz radio (wlshim on the closed wl core) is not part of the
-  series and cannot go upstream in its current form.
+* The 2.4 GHz radio (wlshim on the closed wl core, source in `wlshim/`) is
+  not part of the series and cannot go upstream in its current form.
 
 ## Test procedures
 

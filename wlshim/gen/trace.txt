@@ -1,0 +1,3 @@
+# blob functions to trace, one per line (see tools/prep_blob.sh). M3b list:
+# wlc_recvdata wlc_recvdata_sendup_msdus wlc_l2_filter_rcv_data_frame wlc_wnm_packets_handle
+# wlc_sendup_msdus wlc_recvdata_sendpkt wlc_cfp_rxframe wlc_cfp_rx_sendup wlc_ampdu_recvdata

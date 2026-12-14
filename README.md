@@ -5,7 +5,7 @@ patches here), using the router's own bootloader. OpenWrt has no official suppor
 family; this repo provides the kernel, the Wi-Fi driver work and the image format.
 
 > **Status: experimental.** Use it only if you can recover a router with a wired PC and NMRP
-> (see [Recovery](#recovery)). The 2.4 GHz radio is not supported by this build yet. Read
+> (see [Recovery](#recovery)). The 2.4 GHz radio needs a separately built experimental driver. Read
 > [Limitations](#limitations) before flashing. You can always go back to the Netgear firmware.
 
 ## Hardware
@@ -37,7 +37,7 @@ bottom of the router says "RAX50v2" on v2 units. The image checks the board ID, 
 | Saved settings, factory reset | in testing (UBIFS overlay on the NAND) |
 | Firmware upgrades from LuCI / `sysupgrade`, with "keep settings" | in testing; the previous firmware stays as a fallback |
 | Wi-Fi country / regulatory domain, selectable in LuCI (default Panama, `PA`): channels follow the country; the firmware stays on its world setting | works, see First steps |
-| 2.4 GHz Wi-Fi | **not in this build**: the integrated radio needs Broadcom's closed driver core; an experimental driver for it is in development |
+| 2.4 GHz Wi-Fi | **experimental, not in the image**: access point works with the separately built [`wlshim`](wlshim/README.md) module, which runs Broadcom's closed driver core |
 | Hardware flow offloading (SYSTEMPORT packet engine) | works for wired IPv4 TCP/UDP routing between Ethernet ports, on by default; Wi-Fi traffic uses software offloading |
 | WireGuard VPN | works (kernel module, `wireguard-tools`, LuCI protocol) |
 | Bluetooth over USB | dongles with `btusb` support (Realtek firmware included), BlueZ |
@@ -129,8 +129,9 @@ nmrpflash -v -i <interface> -f RAX50v2-V1.1.7.40_2.1.36.chk
 
 ## Limitations
 
-* **2.4 GHz Wi-Fi is not supported by this build.** The radio built into the SoC is run by Broadcom's closed
-  driver core; the experimental driver for it is not part of this repository.
+* **2.4 GHz Wi-Fi is not in the image.** The radio built into the SoC is run by Broadcom's closed driver core.
+  The experimental [`wlshim`](wlshim/README.md) module (source here, built separately because it links
+  Broadcom's binary) runs it as an access point, 20 MHz only.
 * **160 MHz and the DFS channels (52-144) are experimental.** Every 160 MHz channel includes DFS channels, so
   an access point at 160 MHz needs the `brcmfmac` module option `dfs_ap=1`. The firmware then runs the radar
   check (about 60 s) and radar detection itself, but with its default thresholds rather than Netgear's tuned
@@ -178,6 +179,7 @@ The outputs are `RAX50v2-openwrt-<version>.chk` and `RAX50v2-openwrt-<version>-s
 | `kernel/COVER-LETTER.md` | cover letter draft for upstream submission, with the AI disclosure and test summary |
 | `kernel/rax50v2_defconfig` | kernel configuration |
 | `openwrt/` | files added to OpenWrt: firmware upgrade tool, Wi-Fi setup, board and Wi-Fi script fixes |
+| `wlshim/` | experimental 2.4 GHz driver module (built separately; see its README) |
 | `tools/` | build script and the `.chk` / NAND image tools |
 | `DEVELOPMENT.md` | developer notes |
 
