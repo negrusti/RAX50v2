@@ -26,22 +26,28 @@ patch, each one building on its own.
 | 17 | `wifi: brcmfmac:` 160 MHz and firmware DFS on the BCM6715 | 5 GHz, `dfs_ap=1` opt-in |
 | 18 | `wifi: brcmfmac:` bridge station interfaces by MAC address translation (WET) | 5 GHz client bridging, `wet=1` opt-in |
 | 19 | `wifi: brcmfmac: msgbuf:` recover a stalled multicast flowring of an AP | 5 GHz AP keeps working when the firmware stops fetching its broadcast ring |
+| 20 | `wifi: brcmfmac:` control port over nl80211 | EAPOL to wpa_supplicant/hostapd over nl80211; a WET station can connect from inside a bridge |
 
 The wireless patches are ordered so that the device IDs come last: until
 patch 16 the new code is present but no BCM6715 binds.
-Patch 19 is the newest: it runs on the router, and its recovery (deleting the
+Patch 20 is the newest: with it, a station bridged with WET from boot
+connects (without it the bridge drops the 4-way handshake), and the access
+points still complete their handshakes; it runs on the router.
+Patch 19 runs on the router, and its recovery (deleting the
 stalled ring) was tested by hand on a stalled AP; the watchdog has not yet
 seen a stall on its own.
-Patch 18 (WET) was tested on the router as a module for IPv4
-(DHCP, ICMP, DNS, HTTP through a bridge behind the station); IPv6 is untested
-and in images it is built in but off by default.
+Patch 18 (WET) was tested on the router for IPv4 and IPv6: first as a module
+(DHCP, ICMP, DNS, HTTP through a bridge behind the station), then with patch 20
+and OpenWrt's `option wds '1'` from boot, with the 2.4 GHz AP in the bridge: a
+phone got its IPv4 and IPv6 addresses from the upstream router and passed an
+IPv6 test. In images it is built in but off by default.
 Patch 17 is the least tested of the rest: the 160 MHz capabilities and a
 firmware-DFS access point on channel 36 have run on the router, but a 160 MHz
 client and a real radar event have not.
 
 ### How the series is checked
 
-* Each brcmfmac patch (10–19) builds on its own with `-Werror`
+* Each brcmfmac patch (10–20) builds on its own with `-Werror`
   (out-of-tree `make M=` against the RAX50v2 config). The SYSTEMPORT
   patches 3–5 build with `-Werror`, patch 5 with the offload both off (no
   `spe_ft` symbols) and on.
@@ -61,7 +67,7 @@ client and a real radar event have not.
 * AI disclosure: each changelog says the patch was written with an AI
   coding assistant, as `Documentation/process/generated-content.rst` asks.
   `kernel/COVER-LETTER.md` has the full disclosure (tool, kind of prompts,
-  what it produced) and what was tested, for the `[PATCH 00/19]` mail.
+  what it produced) and what was tested, for the `[PATCH 00/20]` mail.
 * Device tree bindings: `brcm,bca-smp`, `brcm,bcm63178-systemport`,
   `brcm,bcm63178-wlan`, the switch, USB and PCIe compatibles, and
   `netgear,rax50v2` need YAML binding patches. MAINTAINERS entries are

@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Tue, 15 Dec 2026 02:00:00 +0000
+Subject: [PATCH 20/20] wifi: brcmfmac: support the control port over nl80211
+
+wpa_supplicant and hostapd exchange EAPOL frames with brcmfmac through
+the network stack, on a packet socket. When a station interface is a
+port of a bridge, as with the WET support of the previous patch, the
+bridge keeps the port disabled while wpa_supplicant holds the interface
+dormant for the 4-way handshake, and drops the EAPOL frames from the
+access point. The handshake times out and the station never connects.
+It only worked when the station was added to the bridge after
+connecting.
+
+mac80211 drivers avoid this with the control port over nl80211: EAPOL
+frames go to and come from the process that owns the connection
+directly. Add it to brcmfmac:
+
+- Remember from the connect and start_ap crypto settings whether
+  userspace asked for the control port over nl80211, and whether
+  pre-authentication frames are excluded.
+- On receive, pass EAPOL (and, unless excluded, pre-authentication)
+  frames to cfg80211_rx_control_port(). If nobody owns the connection,
+  the frame takes the normal path. The firmware decrypts and does not
+  tell whether a frame was protected, so frames are reported as
+  protected.
+- Add tx_control_port, which builds the Ethernet frame and queues it on
+  the interface like a frame from the stack. The firmware decides on
+  encryption, so noencrypt is not used. Transmit status is not
+  reported.
+- Advertise NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211 and
+  NL80211_EXT_FEATURE_CONTROL_PORT_NO_PREAUTH.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog; the result was
+built and run on a Netgear RAX50v2, where a station bridged with WET
+from boot now connects to its access point, and the access points of
+the same radio still complete the handshake with their clients.
+---
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c         | 49 ++++++++++++++++++++++++++++++++++++++++
+ .../wireless/broadcom/brcm80211/brcmfmac/core.c    | 32 ++++++++++++++++++++++++++++++++
+ .../wireless/broadcom/brcm80211/brcmfmac/core.h    |  4 ++++
+ 3 files changed, 85 insertions(+)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -2511,6 +2511,11 @@
+ 	if (!check_vif_up(ifp->vif))
+ 		return -EIO;
+ 
++	WRITE_ONCE(ifp->control_port_nl80211,
++		   sme->crypto.control_port_over_nl80211);
++	WRITE_ONCE(ifp->control_port_no_preauth,
++		   sme->crypto.control_port_no_preauth);
++
+ 	if (!sme->ssid) {
+ 		bphy_err(drvr, "Invalid ssid\n");
+ 		return -EOPNOTSUPP;
+@@ -5546,6 +5551,9 @@
+ 	dev_role = ifp->vif->wdev.iftype;
+ 	mbss = ifp->vif->mbss;
+ 
++	WRITE_ONCE(ifp->control_port_nl80211, crypto->control_port_over_nl80211);
++	WRITE_ONCE(ifp->control_port_no_preauth, crypto->control_port_no_preauth);
++
+ 	if (is_6715 && secondary_ap) {
+ 		u32 cur = 0;
+ 
+@@ -5969,6 +5977,42 @@
+ 	vif->mgmt_rx_reg = upd->interface_stypes;
+ }
+ 
++/* Send an EAPOL frame given over nl80211 like one from the network stack.
++ * The firmware decides on encryption, so noencrypt is not used.
++ */
++static int
++brcmf_cfg80211_tx_control_port(struct wiphy *wiphy, struct net_device *ndev,
++			       const u8 *buf, size_t len, const u8 *dest,
++			       const __be16 proto, const bool noencrypt,
++			       int link_id, u64 cookie)
++{
++	unsigned int hroom = LL_RESERVED_SPACE(ndev);
++	struct sk_buff *skb;
++	struct ethhdr *eh;
++	int ret;
++
++	skb = netdev_alloc_skb(ndev, hroom + ETH_HLEN + len);
++	if (!skb)
++		return -ENOMEM;
++	skb_reserve(skb, hroom);
++
++	eh = skb_put(skb, ETH_HLEN);
++	ether_addr_copy(eh->h_dest, dest);
++	ether_addr_copy(eh->h_source, ndev->dev_addr);
++	eh->h_proto = proto;
++	skb_put_data(skb, buf, len);
++
++	skb_reset_mac_header(skb);
++	skb_set_network_header(skb, ETH_HLEN);
++	skb->protocol = proto;
++	skb->priority = 7;
++	skb->dev = ndev;
++
++	ret = dev_queue_xmit(skb);
++	if (ret > 0)
++		ret = net_xmit_errno(ret);
++	return ret;
++}
+ 
+ int
+ brcmf_cfg80211_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
+@@ -6465,6 +6509,7 @@
+ 	.update_mgmt_frame_registrations =
+ 		brcmf_cfg80211_update_mgmt_frame_registrations,
+ 	.mgmt_tx = brcmf_cfg80211_mgmt_tx,
++	.tx_control_port = brcmf_cfg80211_tx_control_port,
+ 	.set_cqm_rssi_range_config = brcmf_cfg80211_set_cqm_rssi_range_config,
+ 	.remain_on_channel = brcmf_p2p_remain_on_channel,
+ 	.cancel_remain_on_channel = brcmf_cfg80211_cancel_remain_on_channel,
+@@ -8524,6 +8569,10 @@
+ 				      NL80211_EXT_FEATURE_DFS_OFFLOAD);
+ 
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CQM_RSSI_LIST);
++	wiphy_ext_feature_set(wiphy,
++			      NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211);
++	wiphy_ext_feature_set(wiphy,
++			      NL80211_EXT_FEATURE_CONTROL_PORT_NO_PREAUTH);
+ 
+ 	wiphy_read_of_freq_limits(wiphy);
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -414,6 +414,35 @@
+ 	spin_unlock_irqrestore(&ifp->netif_stop_lock, flags);
+ }
+ 
++/* With the control port over nl80211, EAPOL frames go to the supplicant or
++ * authenticator through nl80211 rather than the network stack, which does
++ * not deliver them while the port of a bridged station is not forwarding.
++ * If nobody owns the connection, they take the normal path.
++ */
++static bool brcmf_netif_rx_control_port(struct brcmf_if *ifp,
++					struct sk_buff *skb)
++{
++	unsigned int len = skb->len;
++
++	if (!READ_ONCE(ifp->control_port_nl80211))
++		return false;
++	if (skb->protocol != htons(ETH_P_PAE) &&
++	    (skb->protocol != htons(ETH_P_PREAUTH) ||
++	     READ_ONCE(ifp->control_port_no_preauth)))
++		return false;
++
++	/* The firmware decrypts and does not say whether the frame was
++	 * protected.
++	 */
++	if (!cfg80211_rx_control_port(ifp->ndev, skb, false, -1))
++		return false;
++
++	ifp->ndev->stats.rx_bytes += len;
++	ifp->ndev->stats.rx_packets++;
++	brcmu_pkt_buf_free_skb(skb);
++	return true;
++}
++
+ void brcmf_netif_rx(struct brcmf_if *ifp, struct sk_buff *skb)
+ {
+ 	/* Most of Broadcom's firmwares send 802.11f ADD frame every time a new
+@@ -433,6 +462,9 @@
+ 		return;
+ 	}
+ 
++	if (brcmf_netif_rx_control_port(ifp, skb))
++		return;
++
+ 	brcmf_wet_rx(ifp, skb);
+ 
+ 	ifp->ndev->stats.rx_bytes += skb->len;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+@@ -185,6 +185,8 @@
+  * @pend_8021x_wait: used for signalling change in count.
+  * @fwil_fwerr: flag indicating fwil layer should return firmware error codes.
+  * @wet: MAC address translation state, when the station is bridged (WET).
++ * @control_port_nl80211: EAPOL frames go to userspace over nl80211.
++ * @control_port_no_preauth: pre-authentication frames stay in the stack.
+  */
+ struct brcmf_if {
+ 	struct brcmf_pub *drvr;
+@@ -204,6 +206,8 @@
+ 	u8 ipv6addr_idx;
+ 	bool fwil_fwerr;
+ 	struct brcmf_wet __rcu *wet;
++	bool control_port_nl80211;
++	bool control_port_no_preauth;
+ };
+ 
+ int brcmf_netdev_wait_pend8021x(struct brcmf_if *ifp);
+-- 
+2.43.0
+
