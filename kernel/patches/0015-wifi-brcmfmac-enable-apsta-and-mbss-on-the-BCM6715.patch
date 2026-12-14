@@ -1,11 +1,17 @@
-From 8c4669a127ed04ad9d9c7217b4e696fbe5110c11 Mon Sep 17 00:00:00 2001
+From 287965824f5560221cfcf3b0f42971d52559203c Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:52 +0000
-Subject: [PATCH 15/16] wifi: brcmfmac: enable apsta and mbss on the BCM6715
+Subject: [PATCH 15/17] wifi: brcmfmac: enable apsta and mbss on the BCM6715
 
 The BCM6715 BCA firmware starts with apsta and mbss off, and an access
 point interface next to the station interface then fails to start. Turn
 both on during the firmware preinit, as the vendor driver does.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../wireless/broadcom/brcm80211/brcmfmac/common.c    | 12 ++++++++++++
  1 file changed, 12 insertions(+)

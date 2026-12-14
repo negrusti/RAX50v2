@@ -1,7 +1,7 @@
-From 7a532bab2a2e20fdb6b476e878a910d37b9a95e4 Mon Sep 17 00:00:00 2001
+From 59d4e5432025ab322cff6a4dbbfc9260bf8cbc06 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:51 +0000
-Subject: [PATCH 14/16] wifi: brcmfmac: cfg80211: support the BCM6715 BCA
+Subject: [PATCH 14/17] wifi: brcmfmac: cfg80211: support the BCM6715 BCA
  firmware
 
 Add the cfg80211 changes needed to run the BCM6715 with its BCA 17.10
@@ -17,6 +17,12 @@ firmware:
  - Regulatory: the built-in CLM of the shipped firmware holds only the
    world locale and refuses every other country code, so keep the
    firmware locale and leave the country rules to cfg80211.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 341 +++++++++++++++---
  .../broadcom/brcm80211/brcmfmac/cfg80211.h    |   1 +

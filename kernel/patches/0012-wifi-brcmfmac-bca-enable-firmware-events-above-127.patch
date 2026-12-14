@@ -1,12 +1,18 @@
-From 9ddf23bf0b9be5fde05a838569b69ae402c3122c Mon Sep 17 00:00:00 2001
+From 2e02a449e90109d92d18a0185cdd47c50e3e73bf Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:51 +0000
-Subject: [PATCH 12/16] wifi: brcmfmac: bca: enable firmware events above 127
+Subject: [PATCH 12/17] wifi: brcmfmac: bca: enable firmware events above 127
 
 BCA firmware only takes event numbers 0 to 127 through the "event_msgs"
 iovar. Higher ones, such as WLC_E_HWA_EVENT (181) that starts RX on the
 BCM6715, have to be enabled through "event_msgs_ext". Implement the
 activate_events vendor op for BCA with it.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../broadcom/brcm80211/brcmfmac/bca/core.c    | 39 +++++++++++++++++++
  1 file changed, 39 insertions(+)

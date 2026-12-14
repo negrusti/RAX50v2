@@ -1,11 +1,17 @@
-From b5ce3930f2542a4ed26200bc81abe6419cc72134 Mon Sep 17 00:00:00 2001
+From ba8e73239f88194def74e3955dfbfa815c3c8908 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:49 +0000
-Subject: [PATCH 08/16] PCI: brcmstb: add BCM63178 support
+Subject: [PATCH 08/17] PCI: brcmstb: add BCM63178 support
 
 Support the PCIe root complex of BCM63178, which connects the 5 GHz
 radio on boards such as the Netgear RAX50v2: inbound UBUS window setup,
 and unmasking of the legacy INTx interrupts in the BCA interrupt block.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/pci/controller/pcie-brcmstb.c | 48 ++++++++++++++++++++++++---
  1 file changed, 44 insertions(+), 4 deletions(-)

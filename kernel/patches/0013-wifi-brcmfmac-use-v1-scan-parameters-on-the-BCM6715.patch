@@ -1,12 +1,18 @@
-From f0060979cb55088536c48c483634cb4a4c6b6a7e Mon Sep 17 00:00:00 2001
+From b86d1f26c05b4436fa37a87238b34a6fab6c0c3d Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:51 +0000
-Subject: [PATCH 13/16] wifi: brcmfmac: use v1 scan parameters on the BCM6715
+Subject: [PATCH 13/17] wifi: brcmfmac: use v1 scan parameters on the BCM6715
 
 The BCM6715 BCA firmware reports scan_ver 2, but means the v1 scan
 parameters extended to 80 bytes rather than brcmfmac's v2 layout, and
 rejects the latter. It accepts the v1 layout, so clear
 BRCMF_FEAT_SCAN_V2 for this chip.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c | 7 +++++++
  1 file changed, 7 insertions(+)

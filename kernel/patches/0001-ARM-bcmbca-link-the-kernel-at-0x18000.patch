@@ -1,11 +1,17 @@
-From 8f0161ebcecfe6f89049b7df6a830813ecbfee95 Mon Sep 17 00:00:00 2001
+From fef9b1f86de5488804a952cd2ff840a3ec9998aa Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:46 +0000
-Subject: [PATCH 01/16] ARM: bcmbca: link the kernel at 0x18000
+Subject: [PATCH 01/17] ARM: bcmbca: link the kernel at 0x18000
 
 Broadcom CFE on BCMBCA boards decompresses the kernel to physical 0x18000
 and places the DTB at 0x8000, so the default 0x8000 text offset collides
 with the DTB. Use the offset CFE expects.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  arch/arm/Makefile | 2 ++
  1 file changed, 2 insertions(+)

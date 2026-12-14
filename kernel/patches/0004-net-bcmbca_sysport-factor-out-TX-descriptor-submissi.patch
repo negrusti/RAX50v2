@@ -1,7 +1,7 @@
-From e4a48b81cfe43d13a05ebfe0614334c355f15e00 Mon Sep 17 00:00:00 2001
+From 0e8a823504d38c6242dcfe4705415076b3bd6762 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:47 +0000
-Subject: [PATCH 04/16] net: bcmbca_sysport: factor out TX descriptor
+Subject: [PATCH 04/17] net: bcmbca_sysport: factor out TX descriptor
  submission
 
 Move the filling of a TX descriptor and the doorbell write out of
@@ -13,6 +13,12 @@ enabled.
 
 The flowtable offload added next submits forwarded RX buffers through
 the same helper.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../net/ethernet/broadcom/bcmbca_sysport.c    | 56 ++++++++++---------
  1 file changed, 30 insertions(+), 26 deletions(-)

@@ -1,7 +1,7 @@
-From cff74ec8da29937b0932f4459ef7830c705d480e Mon Sep 17 00:00:00 2001
+From a1267e176ce6b1ca1d7b684c65b5445b2b13dda6 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:47 +0000
-Subject: [PATCH 05/16] net: bcmbca_sysport: offload netfilter flowtables to
+Subject: [PATCH 05/17] net: bcmbca_sysport: offload netfilter flowtables to
  the SPE
 
 The BCM63178 SYSTEMPORT has a packet engine (SPE) that can rewrite a
@@ -32,6 +32,12 @@ switch ports are then offloaded and the rest stays on the software path.
 Per-flow state and counters are readable in the spe_ft sysfs attribute.
 Offload of new flows can be turned off with
 "ethtool -K <conduit> hw-tc-offload off".
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/net/ethernet/broadcom/Kconfig         |  15 +
  .../net/ethernet/broadcom/bcmbca_sysport.c    |  54 +-
@@ -206,7 +212,7 @@ index cae09453f..c5150c3e4 100644
  	},
 diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h
 new file mode 100644
-index 000000000..d898dfcac
+index 000000000..1ab46bc25
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft.h
 @@ -0,0 +1,865 @@
@@ -1077,7 +1083,7 @@ index 000000000..d898dfcac
 +ATTRIBUTE_GROUPS(sysport_spe);
 diff --git a/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h
 new file mode 100644
-index 000000000..84d72f89e
+index 000000000..23fbb54ad
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcmbca_sysport_ft_enc.h
 @@ -0,0 +1,137 @@

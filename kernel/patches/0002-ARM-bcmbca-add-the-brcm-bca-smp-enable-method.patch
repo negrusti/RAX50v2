@@ -1,7 +1,7 @@
-From dfa6607444b936bbeee6686b93dcc6dfb79a9152 Mon Sep 17 00:00:00 2001
+From 47ca0513c34b624d15cec2772e87c80fccf7c613 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:46 +0000
-Subject: [PATCH 02/16] ARM: bcmbca: add the brcm,bca-smp enable method
+Subject: [PATCH 02/17] ARM: bcmbca: add the brcm,bca-smp enable method
 
 CFE on the ARMv7 BCMBCA SoCs (BCM63178, BCM6755, ...) has no PSCI. It
 parks the secondary cores in WFI; after a wakeup SGI each core reads a
@@ -13,6 +13,12 @@ CPU hotplug, which ARM requires before it will kexec from an SMP kernel,
 parks an offlined core in a small loop copied to reserved low memory
 that behaves like CFE: it polls the mailbox and jumps when the next
 kernel (or a later online) writes an entry address there.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  arch/arm/mach-bcm/Makefile         |   1 +
  arch/arm/mach-bcm/bcmbca_headsmp.S |  64 ++++++++++

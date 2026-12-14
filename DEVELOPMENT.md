@@ -23,13 +23,17 @@ patch, each one building on its own.
 | 14 | `wifi: brcmfmac: cfg80211:` AP, AP+STA, HE, regulatory | 5 GHz |
 | 15 | `wifi: brcmfmac:` apsta and mbss at preinit | 5 GHz AP next to STA |
 | 16 | `wifi: brcmfmac: pcie:` BCM6715 PCIe IPC; enables the device | 5 GHz |
+| 17 | `wifi: brcmfmac:` 160 MHz and firmware DFS on the BCM6715 | 5 GHz, `dfs_ap=1` opt-in |
 
 The wireless patches are ordered so that the device IDs come last: until
 patch 16 the new code is present but no BCM6715 binds.
+Patch 17 is the newest and least tested: the 160 MHz capabilities and a
+firmware-DFS access point on channel 36 have run on the router, but a 160 MHz
+client and a real radar event have not.
 
 ### How the series is checked
 
-* Each brcmfmac patch (10–16) builds on its own with `-Werror`
+* Each brcmfmac patch (10–17) builds on its own with `-Werror`
   (out-of-tree `make M=` against the RAX50v2 config). The SYSTEMPORT
   patches 3–5 build with `-Werror`, patch 5 with the offload both off (no
   `spe_ft` symbols) and on.
@@ -43,8 +47,13 @@ patch 16 the new code is present but no BCM6715 binds.
 
 ### Open items before upstream submission
 
-* `Signed-off-by:` lines are missing. Add them when sending
-  (`git rebase --signoff` or `git format-patch --signoff`).
+* `Signed-off-by:` lines are missing. Only a human can add them, as the
+  certification of the Developer Certificate of Origin
+  (`git format-patch --signoff`).
+* AI disclosure: each changelog says the patch was written with an AI
+  coding assistant, as `Documentation/process/generated-content.rst` asks.
+  `kernel/COVER-LETTER.md` has the full disclosure (tool, kind of prompts,
+  what it produced) and what was tested, for the `[PATCH 00/17]` mail.
 * Device tree bindings: `brcm,bca-smp`, `brcm,bcm63178-systemport`,
   `brcm,bcm63178-wlan`, the switch, USB and PCIe compatibles, and
   `netgear,rax50v2` need YAML binding patches. MAINTAINERS entries are

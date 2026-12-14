@@ -1,11 +1,17 @@
-From 220fb6341e25e66a0f62662e5be332bf14ea61ca Mon Sep 17 00:00:00 2001
+From 0e80f3baf19d975f453b051d5611737c44110796 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:48 +0000
-Subject: [PATCH 06/16] net: dsa: bcm_sf2: support the BCM63178 switch
+Subject: [PATCH 06/17] net: dsa: bcm_sf2: support the BCM63178 switch
 
 Add the BCM63178 Starfighter 2 switch (BCM6750 and similar), and keep
 every port in the untag map of the default VLAN so frames leave untagged
 when a port joins a VLAN-aware bridge, instead of carrying a VID 0 tag.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/net/dsa/b53/b53_common.c |  25 ++++++-
  drivers/net/dsa/b53/b53_priv.h   |   1 +

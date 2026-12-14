@@ -1,12 +1,18 @@
-From e8d5675f2494e138ee191ba361e4a2547df29599 Mon Sep 17 00:00:00 2001
+From 8799c7f40c2bdd3e924ea51e2de2f7c965afa608 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:47 +0000
-Subject: [PATCH 03/16] net: ethernet: broadcom: add BCMBCA SYSTEMPORT driver
+Subject: [PATCH 03/17] net: ethernet: broadcom: add BCMBCA SYSTEMPORT driver
 
 The BCA SoCs of the BCM47622 and BCM63178 families connect their
 integrated Starfighter 2 switch to the CPU through a SYSTEMPORT variant
 that is not register compatible with the one handled by bcmsysport. Add
 a driver for it, used as the DSA conduit of the switch.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/net/ethernet/broadcom/Kconfig         |   13 +
  drivers/net/ethernet/broadcom/Makefile        |    1 +

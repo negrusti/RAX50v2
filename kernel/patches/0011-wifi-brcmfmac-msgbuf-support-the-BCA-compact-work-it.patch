@@ -1,7 +1,7 @@
-From 41527735a3daddbd4ad47c4dd20524af85eeefa9 Mon Sep 17 00:00:00 2001
+From 1315e92dc4fee57809dcdb9be6cc705f5b3d3394 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:50 +0000
-Subject: [PATCH 11/16] wifi: brcmfmac: msgbuf: support the BCA compact work
+Subject: [PATCH 11/17] wifi: brcmfmac: msgbuf: support the BCA compact work
  items
 
 Firmware of Broadcom's BCA router branch (17.10) for the BCM6715 uses
@@ -24,6 +24,12 @@ affected.
 Raw 802.11 RX completions are only passed to a monitor interface when
 the experimental bca_monitor_capture module parameter is set; the
 monitor interface then uses firmware monitor mode 1.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../broadcom/brcm80211/brcmfmac/bus.h         |   5 +
  .../broadcom/brcm80211/brcmfmac/core.c        |   3 +-

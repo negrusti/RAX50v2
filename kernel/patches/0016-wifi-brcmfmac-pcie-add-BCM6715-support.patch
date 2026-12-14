@@ -1,7 +1,7 @@
-From ffe0b8ef2bc8e4b655d8ffb192129e244ee7b0ae Mon Sep 17 00:00:00 2001
+From 19745dbb3cdf87e566abdd58d4222a7a56208d77 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:52 +0000
-Subject: [PATCH 16/16] wifi: brcmfmac: pcie: add BCM6715 support
+Subject: [PATCH 16/17] wifi: brcmfmac: pcie: add BCM6715 support
 
 The BCM6715 BCA firmware uses an extended PCIe IPC (revision 0x80 | 5):
 the shared area grows to 128 bytes with device and host capability
@@ -20,6 +20,12 @@ item formats and RX buffer length. Support it:
  - Dump the dongle console after a failed firmware start.
 
 Firmware: brcmfmac6715-pcie.bin. Enable the BCM6715 PCIe device IDs.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../broadcom/brcm80211/brcmfmac/pcie.c        | 620 +++++++++++++++---
  1 file changed, 536 insertions(+), 84 deletions(-)

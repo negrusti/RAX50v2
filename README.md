@@ -5,8 +5,8 @@ patches here), using the router's own bootloader. OpenWrt has no official suppor
 family; this repo provides the kernel, the Wi-Fi driver work and the image format.
 
 > **Status: experimental.** Use it only if you can recover a router with a wired PC and NMRP
-> (see [Recovery](#recovery)). The 2.4 GHz radio does not work yet. Read [Limitations](#limitations)
-> before flashing. You can always go back to the Netgear firmware.
+> (see [Recovery](#recovery)). The 2.4 GHz radio is not supported by this build yet. Read
+> [Limitations](#limitations) before flashing. You can always go back to the Netgear firmware.
 
 ## Hardware
 
@@ -32,13 +32,15 @@ bottom of the router says "RAX50v2" on v2 units. The image checks the board ID, 
 | USB 2.0 / 3.0 | works (storage tested) |
 | Hardware watchdog | works |
 | 5 GHz Wi-Fi: access point, client (station), both at once | works, 802.11ax (HE) at 80 MHz |
+| 5 GHz 160 MHz | experimental: advertised; an access point at 160 MHz needs the DFS option, see Limitations |
 | Monitor mode | works |
 | Saved settings, factory reset | in testing (UBIFS overlay on the NAND) |
 | Firmware upgrades from LuCI / `sysupgrade`, with "keep settings" | in testing; the previous firmware stays as a fallback |
 | Wi-Fi country / regulatory domain, selectable in LuCI (default Panama, `PA`): channels follow the country; the firmware stays on its world setting | works, see First steps |
-| 2.4 GHz Wi-Fi | **not yet**: no open driver for the integrated radio |
-| 160 MHz, DFS channels | not yet |
-| Hardware NAT offload | no; software flow offloading is available in the firewall settings |
+| 2.4 GHz Wi-Fi | **not in this build**: the integrated radio needs Broadcom's closed driver core; an experimental driver for it is in development |
+| Hardware flow offloading (SYSTEMPORT packet engine) | works for wired IPv4 TCP/UDP routing between Ethernet ports, on by default; Wi-Fi traffic uses software offloading |
+| WireGuard VPN | works (kernel module, `wireguard-tools`, LuCI protocol) |
+| Bluetooth over USB | dongles with `btusb` support (Realtek firmware included), BlueZ |
 | LEDs, buttons | partial |
 
 "In testing" means it is implemented and goes through hardware testing before a release.
@@ -127,15 +129,21 @@ nmrpflash -v -i <interface> -f RAX50v2-V1.1.7.40_2.1.36.chk
 
 ## Limitations
 
-* **2.4 GHz Wi-Fi doesn't work.** The radio built into the SoC has no open driver yet.
-* **5 GHz runs at up to 80 MHz.** 160 MHz and the DFS channels (52-144) are not enabled yet.
+* **2.4 GHz Wi-Fi is not supported by this build.** The radio built into the SoC is run by Broadcom's closed
+  driver core; the experimental driver for it is not part of this repository.
+* **160 MHz and the DFS channels (52-144) are experimental.** Every 160 MHz channel includes DFS channels, so
+  an access point at 160 MHz needs the `brcmfmac` module option `dfs_ap=1`. The firmware then runs the radar
+  check (about 60 s) and radar detection itself, but with its default thresholds rather than Netgear's tuned
+  ones. With a Wi-Fi uplink, the access point stays on the uplink's channel and width.
 * **Access point + Wi-Fi uplink share one channel.** That's a property of the radio: the access point always
   uses the uplink's channel and width.
 * **Up to 4 access point networks** on the 5 GHz radio, or 1 uplink + 1 access point.
 * The Wi-Fi status shown in LuCI is incomplete (for example, some bit rates show as unknown).
 * **Packages:** the kernel is not OpenWrt's own, so kernel module packages (`kmod-*`) from the OpenWrt package
   feeds can't be installed. Userspace packages (`apk add ...`) work.
-* No hardware NAT offload. Software flow offloading (Network > Firewall > Routing/NAT Offloading) works.
+* **Hardware flow offloading** covers only routed IPv4 TCP/UDP between the Ethernet ports. Offloaded packets
+  bypass the firewall and traffic shaping (SQM) once a connection is established. Turn it off with
+  Network > Firewall > Routing/NAT Offloading, or `uci set firewall.@defaults[0].flow_offloading_hw=0`.
 
 ## Building
 
@@ -167,6 +175,7 @@ The outputs are `RAX50v2-openwrt-<version>.chk` and `RAX50v2-openwrt-<version>-s
 | Path | Contents |
 |---|---|
 | `kernel/patches/` | patch series against mainline Linux (`kernel/BASE`): boot, Ethernet and its flowtable offload, switch, USB, PCIe, device tree, BCM6715 Wi-Fi (see `DEVELOPMENT.md`) |
+| `kernel/COVER-LETTER.md` | cover letter draft for upstream submission, with the AI disclosure and test summary |
 | `kernel/rax50v2_defconfig` | kernel configuration |
 | `openwrt/` | files added to OpenWrt: firmware upgrade tool, Wi-Fi setup, board and Wi-Fi script fixes |
 | `tools/` | build script and the `.chk` / NAND image tools |

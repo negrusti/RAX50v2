@@ -1,7 +1,7 @@
-From dbdceaf1ca1400f0cbb3b67be8fbbef9904886f6 Mon Sep 17 00:00:00 2001
+From d3671e47e64aa56319caf9d60b372d01e979bec0 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:50 +0000
-Subject: [PATCH 10/16] wifi: brcmfmac: chip: add BCM6715 support
+Subject: [PATCH 10/17] wifi: brcmfmac: chip: add BCM6715 support
 
 The BCM6715 is the 4x4 802.11ax PCIe radio used with Broadcom BCA router
 SoCs; some parts identify as chip 43794. Its ARM CA7 core sees its RAM
@@ -11,6 +11,12 @@ dongle RAM, which is above the 4 MiB BRCMF_CHIP_MAX_MEMSIZE, so raise
 that limit to 8 MiB.
 
 Add the chip and PCIe device IDs and these parameters.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  .../wireless/broadcom/brcm80211/brcmfmac/chip.c   | 15 ++++++++++++++-
  .../broadcom/brcm80211/include/brcm_hw_ids.h      |  6 ++++++

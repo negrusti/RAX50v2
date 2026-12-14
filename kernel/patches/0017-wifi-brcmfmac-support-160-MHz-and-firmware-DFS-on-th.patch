@@ -1,0 +1,462 @@
+From 102d3d02ebd91be8e864455dd29e376cbf1aa873 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Mon, 14 Dec 2026 02:32:39 +0000
+Subject: [PATCH 17/17] wifi: brcmfmac: support 160 MHz and firmware DFS on the
+ BCM6715
+
+The BCM6715 BCA firmware reports 160 MHz in bw_cap for 5 GHz, so VHT160
+is already advertised, but the HE capabilities stop at 80 MHz. Advertise
+HE 160 MHz with the 80 MHz MCS maps, since the v2 rateset has no
+per-bandwidth maps; the he160_nss module parameter can lower the stream
+count. Filter 160 MHz chanspecs by bw_cap like 40 and 80 MHz.
+
+Every 160 MHz channel in 5 GHz spans radar channels. The firmware does
+802.11h itself, so an AP on a channel that cfg80211 or the firmware's
+per-channel information marks as radar now turns on spectrum management
+while the radio is down, and the firmware runs the CAC before the first
+beacon. This is opt-in with the dfs_ap module parameter, because the
+firmware's default radar thresholds are not the board-tuned values the
+vendor driver programs; without it, starting an AP on such a channel
+fails with an error. Radar events are reported to cfg80211, a firmware
+channel move updates the AP chandef from a wiphy work, and CAC and DFS
+stop/resume events are logged.
+
+The world locale of the shipped firmware marks no channel as radar, so
+the host also treats the 5250-5350 and 5470-5725 MHz bands as DFS, and
+firmware DFS is only used where the firmware's regulatory data marks
+radar.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
+---
+ .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 308 +++++++++++++++++-
+ .../broadcom/brcm80211/brcmfmac/cfg80211.h    |   3 +
+ .../broadcom/brcm80211/brcmfmac/fweh.h        |   3 +
+ 3 files changed, 309 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 4473a6593..371ec758b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -236,6 +236,34 @@ static const struct ieee80211_regdomain brcmf_regdom = {
+ 		REG_RULE(5470-10, 5850+10, 160, 6, 20, 0), }
+ };
+ 
++/*
++ * BCM6715 (BCA): an AP whose channel needs radar detection is started only
++ * with dfs_ap=1. The firmware then does 802.11h itself (CAC before the first
++ * beacon, in-service monitoring, channel move on radar); the host only gets
++ * events. Its radar thresholds are the firmware defaults, not the per-board
++ * values the stock Netgear wlconf programs.
++ */
++static bool brcmf_dfs_ap;
++module_param_named(dfs_ap, brcmf_dfs_ap, bool, 0644);
++MODULE_PARM_DESC(dfs_ap, "BCM6715: allow AP on radar channels, with firmware 802.11h DFS");
++
++static uint brcmf_he160_nss;
++module_param_named(he160_nss, brcmf_he160_nss, uint, 0444);
++MODULE_PARM_DESC(he160_nss, "BCM6715: streams advertised for HE 160 MHz (0: same as 80 MHz)");
++
++/* wl ioctls and values (wlioctl_defs.h) */
++#define BRCMF_C_SET_SPECT_MANAGMENT	244
++#define BRCMF_C_GET_SPECT_MANAGMENT	245
++#define BRCMF_C_GET_RADAR		242
++#define BRCMF_SPECT_MNGMT_OFF		0
++#define BRCMF_SPECT_MNGMT_LOOSE_11H	1
++
++static bool brcmf_is_6715_bca(struct brcmf_pub *drvr)
++{
++	return drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA &&
++	       drvr->bus_if->chip == BRCM_CC_6715_CHIP_ID;
++}
++
+ /* Note: brcmf_cipher_suites is an array of int defining which cipher suites
+  * are supported. A pointer to this array and the number of entries is passed
+  * on to upper layers. AES_CMAC defines whether or not the driver supports MFP.
+@@ -5350,6 +5378,120 @@ static bool brcmf_6715_secondary_ap(struct brcmf_if *ifp)
+ 	       primary->vif->wdev.iftype == NL80211_IFTYPE_STATION;
+ }
+ 
++static bool brcmf_chanspec_to_chandef(struct brcmf_cfg80211_info *cfg,
++				      u16 chanspec,
++				      struct cfg80211_chan_def *chandef)
++{
++	struct brcmu_chan ch = { .chspec = chanspec };
++	enum nl80211_band band;
++	int freq;
++
++	cfg->d11inf.decchspec(&ch);
++	switch (ch.band) {
++	case BRCMU_CHAN_BAND_2G:
++		band = NL80211_BAND_2GHZ;
++		break;
++	case BRCMU_CHAN_BAND_5G:
++		band = NL80211_BAND_5GHZ;
++		break;
++	default:
++		return false;
++	}
++
++	memset(chandef, 0, sizeof(*chandef));
++	switch (ch.bw) {
++	case BRCMU_CHAN_BW_20:
++		chandef->width = NL80211_CHAN_WIDTH_20;
++		break;
++	case BRCMU_CHAN_BW_40:
++		chandef->width = NL80211_CHAN_WIDTH_40;
++		break;
++	case BRCMU_CHAN_BW_80:
++		chandef->width = NL80211_CHAN_WIDTH_80;
++		break;
++	case BRCMU_CHAN_BW_160:
++		chandef->width = NL80211_CHAN_WIDTH_160;
++		break;
++	default:
++		return false;
++	}
++	freq = ieee80211_channel_to_frequency(ch.control_ch_num, band);
++	chandef->chan = ieee80211_get_channel(cfg_to_wiphy(cfg), freq);
++	chandef->center_freq1 = ieee80211_channel_to_frequency(ch.chnum, band);
++	return chandef->chan && cfg80211_chandef_valid(chandef);
++}
++
++#define BRCMF_6715_DFS_HOST	BIT(0)	/* cfg80211 or the 5 GHz DFS bands */
++#define BRCMF_6715_DFS_FW	BIT(1)	/* firmware CLM marks radar */
++
++/*
++ * Does @chandef span a radar channel? The host view is cfg80211's DFS flags
++ * plus 5250-5350 and 5470-5725 MHz, which need radar detection in the FCC,
++ * ETSI, IC and MKK rules: the BCM6715 world locale "#a" marks no channel as
++ * radar and the wiphy uses the driver's custom regdomain. The firmware view
++ * is per_chan_info for each 20 MHz subchannel; only that makes the firmware
++ * run CAC and radar detection.
++ */
++static u32 brcmf_6715_chandef_radar(struct brcmf_cfg80211_info *cfg,
++				    struct brcmf_if *ifp,
++				    struct cfg80211_chan_def *chandef)
++{
++	struct wiphy *wiphy = cfg_to_wiphy(cfg);
++	struct brcmu_chan ch;
++	u32 width, freq, info;
++	u32 radar = 0;
++
++	if (chandef->chan->band != NL80211_BAND_5GHZ)
++		return 0;
++	if (cfg80211_chandef_dfs_required(wiphy, chandef,
++					  NL80211_IFTYPE_AP) > 0)
++		radar |= BRCMF_6715_DFS_HOST;
++
++	width = cfg80211_chandef_get_width(chandef);
++	for (freq = chandef->center_freq1 - width / 2 + 10;
++	     freq < chandef->center_freq1 + width / 2; freq += 20) {
++		if ((freq > 5250 && freq < 5350) || (freq > 5470 && freq < 5730))
++			radar |= BRCMF_6715_DFS_HOST;
++		memset(&ch, 0, sizeof(ch));
++		ch.chnum = ieee80211_frequency_to_channel(freq);
++		ch.bw = BRCMU_CHAN_BW_20;
++		cfg->d11inf.encchspec(&ch);
++		info = ch.chspec;
++		if (brcmf_fil_bsscfg_int_query(ifp, "per_chan_info", &info))
++			continue;
++		if (info & WL_CHAN_RADAR) {
++			brcmf_dbg(INFO, "channel %u: firmware radar (0x%x)\n",
++				  ch.chnum, info);
++			radar |= BRCMF_6715_DFS_FW;
++		}
++	}
++	return radar;
++}
++
++/* With the radio down: turn firmware 802.11h on or off for the AP. */
++static int brcmf_6715_set_fw_dfs(struct brcmf_cfg80211_info *cfg,
++				 struct brcmf_if *ifp, bool on)
++{
++	u32 spect = 0, radar = 0;
++	int err;
++
++	if (!on && !cfg->fw_dfs)
++		return 0;
++	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_SPECT_MANAGMENT,
++				    on ? BRCMF_SPECT_MNGMT_LOOSE_11H :
++					 BRCMF_SPECT_MNGMT_OFF);
++	if (err) {
++		bphy_err(cfg->pub, "spect %d failed (%d)\n", on, err);
++		return err;
++	}
++	cfg->fw_dfs = on;
++	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_SPECT_MANAGMENT, &spect);
++	brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_RADAR, &radar);
++	brcmf_info("BCM6715 firmware DFS %s: spect %u radar %#x\n",
++		   on ? "on" : "off", spect, radar);
++	return 0;
++}
++
+ static s32
+ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 			struct cfg80211_ap_settings *settings)
+@@ -5370,6 +5512,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 	u16 chanspec = chandef_to_chanspec(&cfg->d11inf, &settings->chandef);
+ 	bool mbss;
+ 	bool secondary_ap = brcmf_6715_secondary_ap(ifp);
++	bool is_6715 = brcmf_is_6715_bca(drvr);
++	bool radar = false;
++	u32 dfs;
+ 	int is_11d;
+ 	bool supports_11d;
+ 	bool closednet;
+@@ -5384,6 +5529,36 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 	dev_role = ifp->vif->wdev.iftype;
+ 	mbss = ifp->vif->mbss;
+ 
++	if (is_6715 && secondary_ap) {
++		u32 cur = 0;
++
++		/* The AP shares the station's channel; it cannot pick one. */
++		if (!brcmf_fil_iovar_int_get(ifp, "chanspec", &cur) &&
++		    (u16)cur != chanspec)
++			brcmf_info("BCM6715 AP follows station chanspec 0x%04x, not requested 0x%04x\n",
++				   (u16)cur, chanspec);
++	} else if (is_6715 && dev_role == NL80211_IFTYPE_AP && !mbss) {
++		dfs = brcmf_6715_chandef_radar(cfg, ifp, &settings->chandef);
++		radar = !!dfs;
++		if (radar && !brcmf_dfs_ap) {
++			bphy_err(drvr, "chanspec 0x%04x needs radar detection; load brcmfmac with dfs_ap=1 to use firmware DFS\n",
++				 chanspec);
++			return -EOPNOTSUPP;
++		}
++		if (radar && !(dfs & BRCMF_6715_DFS_FW)) {
++			bphy_err(drvr, "chanspec 0x%04x: the firmware region has no radar channel here, so it would not run CAC or radar detection; set a country (ccode/regrev, e.g. CA/804)\n",
++				 chanspec);
++			return -EOPNOTSUPP;
++		}
++		/* 802.11h can only be switched below, with the radio down */
++		if (radar && ifp->ifidx &&
++		    (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_RSDB) ||
++		     brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MCHAN))) {
++			bphy_err(drvr, "firmware DFS needs the AP on the primary interface\n");
++			return -EOPNOTSUPP;
++		}
++	}
++
+ 	/* store current 11d setting */
+ 	if (brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_REGULATORY,
+ 				  &ifp->vif->is_11d)) {
+@@ -5460,6 +5635,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 				goto exit;
+ 			}
+ 			brcmf_fil_iovar_int_set(ifp, "apsta", 0);
++			if (is_6715) {
++				err = brcmf_6715_set_fw_dfs(cfg, ifp, radar);
++				if (err < 0)
++					goto exit;
++			}
+ 		}
+ 
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_INFRA, 1);
+@@ -5494,6 +5674,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 					 chanspec, err);
+ 				goto exit;
+ 			}
++			if (is_6715)
++				brcmf_info("BCM6715 AP chanspec 0x%04x%s\n", chanspec,
++					   radar ? " (firmware CAC first)" : "");
+ 		}
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+ 		if (err < 0) {
+@@ -7124,12 +7307,97 @@ static void brcmf_init_conf(struct brcmf_cfg80211_conf *conf)
+ 	conf->retry_long = (u32)-1;
+ }
+ 
++/* wl_event_radar_detect_data: u32 version, u16 current, u16 target, ... */
++static s32 brcmf_6715_notify_radar(struct brcmf_if *ifp,
++				   const struct brcmf_event_msg *e, void *data)
++{
++	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
++	struct cfg80211_chan_def chandef;
++	u16 cur = 0, target = 0;
++
++	if (e->datalen >= 8) {
++		cur = get_unaligned_le16(data + 4);
++		target = get_unaligned_le16(data + 6);
++	}
++	brcmf_info("BCM6715 radar on chanspec 0x%04x, firmware moves to 0x%04x (ifidx %d)\n",
++		   cur, target, ifp->ifidx);
++	if (cur && brcmf_chanspec_to_chandef(cfg, cur, &chandef))
++		cfg80211_radar_event(cfg_to_wiphy(cfg), &chandef, GFP_KERNEL);
++	return 0;
++}
++
++static s32 brcmf_6715_notify_dfs_log(struct brcmf_if *ifp,
++				     const struct brcmf_event_msg *e,
++				     void *data)
++{
++	brcmf_info("BCM6715 DFS event %u status %u reason %u len %u ifidx %d\n",
++		   e->event_code, e->status, e->reason, e->datalen,
++		   ifp->ifidx);
++	if (e->datalen)
++		print_hex_dump(KERN_INFO, "brcmfmac dfs ", DUMP_PREFIX_OFFSET,
++			       16, 2, data, min_t(u32, e->datalen, 64), false);
++	return 0;
++}
++
++/* Runs with the wiphy lock held, as cfg80211_ch_switch_notify() needs. */
++static void brcmf_6715_csa_work(struct wiphy *wiphy, struct wiphy_work *work)
++{
++	struct brcmf_cfg80211_info *cfg =
++		container_of(work, struct brcmf_cfg80211_info, csa_work);
++	struct brcmf_if *ifp;
++	struct cfg80211_chan_def chandef;
++	struct wireless_dev *wdev;
++	u32 chanspec;
++
++	if (cfg->pub->bus_if->state != BRCMF_BUS_UP)
++		return;
++	ifp = brcmf_get_ifp(cfg->pub, cfg->csa_ifidx);
++	if (!ifp || !ifp->ndev || !ifp->vif)
++		return;
++	wdev = &ifp->vif->wdev;
++	if (wdev->iftype != NL80211_IFTYPE_AP ||
++	    !test_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state))
++		return;
++	if (brcmf_fil_iovar_int_get(ifp, "chanspec", &chanspec) ||
++	    !brcmf_chanspec_to_chandef(cfg, chanspec, &chandef))
++		return;
++	if (cfg80211_chandef_identical(&chandef, &wdev->links[0].ap.chandef))
++		return;
++	brcmf_info("BCM6715 AP %s moved by firmware to chanspec 0x%04x\n",
++		   ifp->ndev->name, (u16)chanspec);
++	cfg80211_ch_switch_notify(ifp->ndev, &chandef, 0);
++}
++
++static s32 brcmf_6715_notify_csa(struct brcmf_if *ifp,
++				 const struct brcmf_event_msg *e, void *data)
++{
++	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
++
++	brcmf_info("BCM6715 channel switch done, ifidx %d status %u\n",
++		   ifp->ifidx, e->status);
++	cfg->csa_ifidx = ifp->ifidx;
++	wiphy_work_queue(cfg_to_wiphy(cfg), &cfg->csa_work);
++	return 0;
++}
++
+ static void brcmf_register_event_handlers(struct brcmf_cfg80211_info *cfg)
+ {
+-	if (cfg->pub->bus_if->fwvid == BRCMF_FWVENDOR_BCA &&
+-	    cfg->pub->bus_if->chip == BRCM_CC_6715_CHIP_ID)
++	if (brcmf_is_6715_bca(cfg->pub)) {
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_AUTH_IND,
+ 				    brcmf_6715_auth_indication);
++		/* codes above 127 need the BCA event_msgs_ext mask */
++		wiphy_work_init(&cfg->csa_work, brcmf_6715_csa_work);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_RADAR_DETECTED,
++				    brcmf_6715_notify_radar);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_CAC_STATE_CHANGE,
++				    brcmf_6715_notify_dfs_log);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_DFS_AP_STOP,
++				    brcmf_6715_notify_dfs_log);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_DFS_AP_RESUME,
++				    brcmf_6715_notify_dfs_log);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_CSA_COMPLETE_IND,
++				    brcmf_6715_notify_csa);
++	}
+ 
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_LINK,
+ 			    brcmf_notify_connect_status);
+@@ -7415,6 +7683,9 @@ static int brcmf_construct_chaninfo(struct brcmf_cfg80211_info *cfg,
+ 		if (!(bw_cap[band->band] & WLC_BW_80MHZ_BIT) &&
+ 		    ch.bw == BRCMU_CHAN_BW_80)
+ 			continue;
++		if (!(bw_cap[band->band] & WLC_BW_160MHZ_BIT) &&
++		    ch.bw == BRCMU_CHAN_BW_160)
++			continue;
+ 
+ 		channel = NULL;
+ 		for (j = 0; j < band->n_channels; j++) {
+@@ -7701,6 +7972,18 @@ static u16 brcmf_6715_he_map(const __le16 *masks, u32 chains)
+ 	return map;
+ }
+ 
++/* Mark streams from @nss on as unsupported; @nss 0 keeps @map. */
++static u16 brcmf_6715_he_nss_limit(u16 map, unsigned int nss)
++{
++	unsigned int i;
++
++	if (!nss)
++		return map;
++	for (i = nss; i < 8; i++)
++		map |= IEEE80211_HE_MCS_NOT_SUPPORTED << (2 * i);
++	return map;
++}
++
+ static void brcmf_6715_register_he(struct brcmf_cfg80211_info *cfg,
+ 				   struct brcmf_if *ifp)
+ {
+@@ -7739,13 +8022,28 @@ static void brcmf_6715_register_he(struct brcmf_cfg80211_info *cfg,
+ 		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
+ 	he->he_cap_elem.phy_cap_info[1] =
+ 		IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
+-	/* No separate rateset for 160 or 80+80 MHz was returned. */
++	/*
++	 * The v2 rateset has one HE map per stream and none per bandwidth,
++	 * so the 160 MHz maps are the 80 MHz ones, optionally cut to
++	 * he160_nss streams. The firmware builds the HE IEs on air itself.
++	 */
+ 	memset(mcs, 0xff, sizeof(*mcs));
+ 	mcs->rx_mcs_80 = cpu_to_le16(rxmap);
+ 	mcs->tx_mcs_80 = cpu_to_le16(txmap);
++	if (bw & WLC_BW_160MHZ_BIT) {
++		u16 rx160 = brcmf_6715_he_nss_limit(rxmap, brcmf_he160_nss);
++		u16 tx160 = brcmf_6715_he_nss_limit(txmap, brcmf_he160_nss);
++
++		he->he_cap_elem.phy_cap_info[0] |=
++			IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
++		mcs->rx_mcs_160 = cpu_to_le16(rx160);
++		mcs->tx_mcs_160 = cpu_to_le16(tx160);
++		brcmf_info("BCM6715 HE 160 MHz RX map %04x TX map %04x\n",
++			   rx160, tx160);
++	}
+ 	_ieee80211_set_sband_iftype_data(band, data, 1);
+-	brcmf_info("BCM6715 HE STA+AP 80 MHz RX map %04x TX map %04x\n",
+-		   rxmap, txmap);
++	brcmf_info("BCM6715 HE STA+AP 80 MHz RX map %04x TX map %04x bw_cap %#x\n",
++		   rxmap, txmap, bw);
+ }
+ 
+ static int brcmf_setup_wiphybands(struct brcmf_cfg80211_info *cfg)
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+index 740d3cce6..c806d7379 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -398,6 +398,9 @@ struct brcmf_cfg80211_info {
+ 	struct completion vif_disabled;
+ 	struct brcmu_d11inf d11inf;
+ 	struct ieee80211_sband_iftype_data he_5g;
++	struct wiphy_work csa_work;
++	int csa_ifidx;
++	bool fw_dfs;
+ 	struct brcmf_assoclist_le assoclist;
+ 	struct brcmf_cfg80211_wowl wowl;
+ 	struct brcmf_pno_info *pno;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h
+index e327dd58d..342f3be4c 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h
+@@ -93,8 +93,11 @@ struct brcmf_cfg80211_info;
+ 	BRCMF_ENUM_DEF(DCS_REQUEST, 73) \
+ 	BRCMF_ENUM_DEF(FIFO_CREDIT_MAP, 74) \
+ 	BRCMF_ENUM_DEF(ACTION_FRAME_RX, 75) \
++	BRCMF_ENUM_DEF(CSA_COMPLETE_IND, 80) \
+ 	BRCMF_ENUM_DEF(TDLS_PEER_EVENT, 92) \
+ 	BRCMF_ENUM_DEF(BCMC_CREDIT_SUPPORT, 127) \
++	BRCMF_ENUM_DEF(RADAR_DETECTED, 160) \
++	BRCMF_ENUM_DEF(CAC_STATE_CHANGE, 184) \
+ 	BRCMF_ABSTRACT_ENUM_DEF(EXT_AUTH_REQ, 0) \
+ 	BRCMF_ABSTRACT_ENUM_DEF(EXT_AUTH_FRAME_RX, 1) \
+ 	BRCMF_ABSTRACT_ENUM_DEF(MGMT_FRAME_TXSTATUS, 2) \
+-- 
+2.43.0
+

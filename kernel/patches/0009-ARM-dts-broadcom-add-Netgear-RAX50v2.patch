@@ -1,7 +1,7 @@
-From 434bc7d8635261b980e62411d7d89017c0051c44 Mon Sep 17 00:00:00 2001
+From 4120d02c1f24942793f4ae3ab73bebf7150beef6 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:49 +0000
-Subject: [PATCH 09/16] ARM: dts: broadcom: add Netgear RAX50v2
+Subject: [PATCH 09/17] ARM: dts: broadcom: add Netgear RAX50v2
 
 Netgear Nighthawk AX6 (RAX50v2): BCM6750 (BCM63178 family, 3x Cortex-A7),
 512 MiB RAM, NAND, 4 LAN + 1 WAN ports on the integrated switch, USB 3.0,
@@ -12,6 +12,12 @@ stock misc and data areas) with the bcm4908 partition parser, which
 names the slot CFE booted "firmware" and the other "backup". The base
 MAC address comes from the CFE NVRAM record in cferom through an nvmem
 cell.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  arch/arm/boot/dts/broadcom/Makefile           |   1 +
  .../dts/broadcom/bcm6750-netgear-rax50v2.dts  | 415 ++++++++++++++++++

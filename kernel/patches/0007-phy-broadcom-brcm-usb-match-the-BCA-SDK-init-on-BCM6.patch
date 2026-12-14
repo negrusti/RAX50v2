@@ -1,11 +1,17 @@
-From 2a29348a63f9e0de9eb32cbb7a558a2ff5f7723e Mon Sep 17 00:00:00 2001
+From efc08ab52694938c9c8d43ba3c3f30b122cc87a4 Mon Sep 17 00:00:00 2001
 From: RAX50v2 port <rax50v2-port@example.invalid>
 Date: Mon, 14 Dec 2026 02:00:48 +0000
-Subject: [PATCH 07/16] phy: broadcom: brcm-usb: match the BCA SDK init on
+Subject: [PATCH 07/17] phy: broadcom: brcm-usb: match the BCA SDK init on
  BCM63178
 
 Follow the Broadcom BCA reference initialisation for the USB PHY on
 BCM63178, so that USB 2.0 and USB 3.0 devices enumerate.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic). It produced the code and this changelog from register
+dumps and tests on the device, under the direction of the submitter,
+who tested the result on a Netgear RAX50v2. The cover letter lists what
+was tested on hardware.
 ---
  drivers/phy/broadcom/phy-brcm-usb-init.c | 56 +++++++++++++++++++++---
  1 file changed, 51 insertions(+), 5 deletions(-)
