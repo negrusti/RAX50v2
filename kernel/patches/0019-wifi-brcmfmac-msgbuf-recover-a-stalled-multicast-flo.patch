@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RAX50v2 port <rax50v2-port@example.invalid>
+Date: Tue, 15 Dec 2026 00:45:00 +0000
+Subject: [PATCH 19/19] wifi: brcmfmac: msgbuf: recover a stalled multicast
+ flowring of an AP
+
+The BCM6715 firmware can stop fetching the broadcast/multicast flowring
+of an AP interface for good. It was seen after hours of operation with
+clients coming and going: the firmware read index stayed put with 511
+items in the ring, ringing the doorbell again did not help, and the
+firmware console showed nothing. brcmfmac then kept queueing frames for
+the ring, and once more than BRCMF_FLOWRING_HIGH were queued,
+brcmf_flowring_block() stopped the netdev. With nothing left to unblock
+it, the AP sent no frame at all: clients associated, but the EAPOL
+frames of the 4-way handshake never left the host (hostapd got ENOBUFS),
+so every client timed out after a few seconds.
+
+Deleting the ring with brcmf_msgbuf_delete_flowring() recovers it: the
+firmware accepts FLOW_RING_DELETE, completes the frames it held, the
+netdev is woken and the next frame creates a new ring. So:
+
+- Add a watchdog that runs every two seconds and looks at the multicast
+  flowrings of AP interfaces. If items are pending and the firmware
+  read index has not moved for three periods, log it and delete the
+  ring. Unicast rings are left alone, since the firmware may hold their
+  frames for a station in power save.
+- Queue at most 512 frames in the host for such a ring and drop new ones
+  above that, so a stalled multicast ring can no longer stop the whole
+  interface.
+- The txstatus timeout in brcmf_msgbuf_delete_flowring() sets
+  outstanding_tx to zero, but the firmware completes the held frames
+  later and the counter went negative, carrying over into the next ring
+  on that flowid. Reset the counter when a ring is configured and do not
+  decrement it below zero.
+
+Why the firmware stops fetching the ring is not known.
+
+This patch was written with an AI coding assistant (Claude, by
+Anthropic) from a diagnosis on the running router: a dump of the
+flowring state and the firmware console, and the deletion of the
+stalled ring. It produced the code and this changelog; the result was
+built and run on a Netgear RAX50v2. The watchdog has not yet seen a
+stall: the recovery it performs was tested by hand on a stalled ring.
+---
+ .../wireless/broadcom/brcm80211/brcmfmac/msgbuf.c  | 94 ++++++++++++++++++-
+ 1 file changed, 92 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -79,6 +79,18 @@
+ 
+ #define BRCMF_MAX_TXSTATUS_WAIT_RETRIES		10
+ 
++/* A multicast flowring of an AP interface queues at most this many packets
++ * in the host. Above it new frames are dropped, so the ring never reaches
++ * BRCMF_FLOWRING_HIGH and never stops the whole interface.
++ */
++#define BRCMF_MSGBUF_BCMC_MAX_QLEN		512
++/* A multicast flowring whose firmware read index does not move for this many
++ * watchdog periods while items are pending is deleted (and recreated by the
++ * next frame): some firmware stops fetching an AP's bcmc ring for good.
++ */
++#define BRCMF_MSGBUF_STALL_PERIOD_MS		2000
++#define BRCMF_MSGBUF_STALL_PERIODS		3
++
+ struct msgbuf_common_hdr {
+ 	u8				msgtype;
+ 	u8				ifidx;
+@@ -439,6 +451,10 @@
+ 	struct work_struct flowring_work;
+ 	spinlock_t flowring_work_lock;
+ 	struct list_head work_queue;
++
++	struct delayed_work stall_work;
++	u16 *stall_rptr;
++	u8 *stall_count;
+ };
+ 
+ struct brcmf_msgbuf_pktid {
+@@ -793,6 +809,8 @@
+ 		return BRCMF_FLOWRING_INVALID_ID;
+ 	}
+ 
++	/* late tx completions of a deleted ring must not carry over */
++	atomic_set(&msgbuf->flowrings[flowid]->outstanding_tx, 0);
+ 	brcmf_commonring_config(msgbuf->flowrings[flowid],
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+ 				brcmf_msgbuf_txflow_itemsize(msgbuf), dma_buf);
+@@ -1103,6 +1121,10 @@
+ 			return 0;
+ 		}
+ 	}
++	if (is_multicast_ether_addr(eh->h_dest) &&
++	    flow->addr_mode[ifidx] == ADDR_DIRECT &&
++	    brcmf_flowring_qlen(flow, flowid) >= BRCMF_MSGBUF_BCMC_MAX_QLEN)
++		return -ENOBUFS;
+ 	queue_count = brcmf_flowring_enqueue(flow, flowid, skb);
+ 	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
+@@ -1180,7 +1202,7 @@
+ 
+ 	set_bit(flowid, msgbuf->txstatus_done_map);
+ 	commonring = msgbuf->flowrings[flowid];
+-	atomic_dec(&commonring->outstanding_tx);
++	atomic_dec_if_positive(&commonring->outstanding_tx);
+ 
+ 	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, tx_status->msg.ifidx),
+ 			 skb, true);
+@@ -1513,7 +1535,7 @@
+ 	brcmf_msgbuf_bca_tx_restore(msgbuf, skb);
+ 	if (flowid < msgbuf->max_flowrings) {
+ 		set_bit(flowid, msgbuf->txstatus_done_map);
+-		atomic_dec(&msgbuf->flowrings[flowid]->outstanding_tx);
++		atomic_dec_if_positive(&msgbuf->flowrings[flowid]->outstanding_tx);
+ 	}
+ 	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, ifidx), skb, true);
+ }
+@@ -1947,6 +1969,62 @@
+ 	brcmf_debugfs_add_entry(drvr, "msgbuf_stats", brcmf_msgbuf_stats_read);
+ }
+ 
++static void brcmf_msgbuf_stall_worker(struct work_struct *work)
++{
++	struct brcmf_msgbuf *msgbuf = container_of(to_delayed_work(work),
++						   struct brcmf_msgbuf,
++						   stall_work);
++	struct brcmf_pub *drvr = msgbuf->drvr;
++	struct brcmf_flowring *flow = msgbuf->flow;
++	struct brcmf_flowring_ring *ring;
++	struct brcmf_commonring *commonring;
++	u16 flowid, rptr;
++	bool pending;
++	u8 *mac;
++
++	if (drvr->bus_if->state != BRCMF_BUS_UP)
++		goto resched;
++
++	for (flowid = 0; flowid < msgbuf->max_flowrings; flowid++) {
++		ring = flow->rings[flowid];
++		if (!ring || ring->status != RING_OPEN) {
++			msgbuf->stall_count[flowid] = 0;
++			continue;
++		}
++		mac = flow->hash[ring->hash_id].mac;
++		if (!is_multicast_ether_addr(mac) ||
++		    flow->addr_mode[brcmf_flowring_ifidx_get(flow, flowid)] !=
++		    ADDR_DIRECT)
++			continue;
++
++		commonring = msgbuf->flowrings[flowid];
++		brcmf_commonring_lock(commonring);
++		if (commonring->cr_update_rptr)
++			commonring->cr_update_rptr(commonring->cr_ctx);
++		rptr = commonring->r_ptr;
++		pending = commonring->w_ptr != rptr;
++		brcmf_commonring_unlock(commonring);
++
++		if (!pending || rptr != msgbuf->stall_rptr[flowid]) {
++			msgbuf->stall_rptr[flowid] = rptr;
++			msgbuf->stall_count[flowid] = 0;
++			continue;
++		}
++		if (++msgbuf->stall_count[flowid] < BRCMF_MSGBUF_STALL_PERIODS)
++			continue;
++
++		bphy_err(drvr, "flowring %u (%pM) stalled: firmware read index %u unchanged for %u ms, %u queued; recreating\n",
++			 flowid, mac, rptr,
++			 BRCMF_MSGBUF_STALL_PERIODS * BRCMF_MSGBUF_STALL_PERIOD_MS,
++			 brcmf_flowring_qlen(flow, flowid));
++		msgbuf->stall_count[flowid] = 0;
++		brcmf_msgbuf_delete_flowring(drvr, flowid);
++	}
++resched:
++	schedule_delayed_work(&msgbuf->stall_work,
++			      msecs_to_jiffies(BRCMF_MSGBUF_STALL_PERIOD_MS));
++}
++
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_bus_msgbuf *if_msgbuf;
+@@ -2056,6 +2134,15 @@
+ 	spin_lock_init(&msgbuf->flowring_work_lock);
+ 	INIT_LIST_HEAD(&msgbuf->work_queue);
+ 
++	msgbuf->stall_rptr = kcalloc(msgbuf->max_flowrings,
++				     sizeof(*msgbuf->stall_rptr), GFP_KERNEL);
++	msgbuf->stall_count = kcalloc(msgbuf->max_flowrings,
++				      sizeof(*msgbuf->stall_count), GFP_KERNEL);
++	INIT_DELAYED_WORK(&msgbuf->stall_work, brcmf_msgbuf_stall_worker);
++	if (msgbuf->stall_rptr && msgbuf->stall_count)
++		schedule_delayed_work(&msgbuf->stall_work,
++				      msecs_to_jiffies(BRCMF_MSGBUF_STALL_PERIOD_MS));
++
+ 	return 0;
+ 
+ fail:
+@@ -2084,6 +2171,9 @@
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 	if (drvr->proto->pd) {
+ 		msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++		cancel_delayed_work_sync(&msgbuf->stall_work);
++		kfree(msgbuf->stall_rptr);
++		kfree(msgbuf->stall_count);
+ 		cancel_work_sync(&msgbuf->flowring_work);
+ 		while (!list_empty(&msgbuf->work_queue)) {
+ 			work = list_first_entry(&msgbuf->work_queue,
+-- 
+2.43.0
+
